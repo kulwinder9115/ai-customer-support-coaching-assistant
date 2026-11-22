@@ -26,6 +26,7 @@ class SessionCreate(BaseModel):
     difficulty: Literal["Easy", "Medium", "Hard"] = "Medium"
     conversation_history: list[dict[str, str]] = Field(default_factory=list)
     retrieved_chunks: list[dict] = Field(default_factory=list)
+    milestone3_results: list[dict] = Field(default_factory=list)
 
 
 class SessionUpdate(BaseModel):
@@ -40,7 +41,9 @@ class SessionUpdate(BaseModel):
     difficulty: Literal["Easy", "Medium", "Hard"] | None = None
     conversation_history: list[dict[str, str]] | None = None
     retrieved_chunks: list[dict] | None = None
+    milestone3_results: list[dict] | None = None
     last_answer: str | None = Field(default=None, max_length=12000)
+    analysis_result: dict = Field(default_factory=dict)
 
 
 def connect():
@@ -88,6 +91,9 @@ def initialize_database():
             ),
         }
 
+        migrations["analysis_result"] = "ALTER TABLE sessions ADD COLUMN analysis_result TEXT NOT NULL DEFAULT '{}'"
+        migrations["milestone3_results"] = "ALTER TABLE sessions ADD COLUMN milestone3_results TEXT NOT NULL DEFAULT '[]'"
+
         for column, statement in migrations.items():
             if column not in existing_columns:
                 connection.execute(statement)
@@ -99,12 +105,12 @@ def serialize(row):
 
     item = dict(row)
 
-    for field in ("retrieved_chunks", "conversation_history"):
+    for field in ("retrieved_chunks", "conversation_history", "analysis_result", "milestone3_results"):
         if field in item:
             try:
                 item[field] = json.loads(item[field] or "[]")
             except (json.JSONDecodeError, TypeError):
-                item[field] = []
+                item[field] = {} if field == "analysis_result" else []
 
     return item
 
@@ -119,9 +125,9 @@ def create_session(data: SessionCreate):
             INSERT INTO sessions (
                 id, session_name, mode, scenario, customer_message,
                 last_answer, retrieved_chunks, created_at, updated_at,
-                persona, difficulty, conversation_history
+                persona, difficulty, conversation_history, milestone3_results
             )
-            VALUES (?, ?, ?, ?, ?, '', ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, '', ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 session_id,
@@ -135,6 +141,7 @@ def create_session(data: SessionCreate):
                 data.persona,
                 data.difficulty,
                 json.dumps(data.conversation_history),
+                json.dumps(data.milestone3_results),
             ),
         )
 
@@ -171,7 +178,7 @@ def update_session(session_id: str, data: SessionUpdate):
     if not changes:
         return get_session(session_id)
 
-    json_fields = {"retrieved_chunks", "conversation_history"}
+    json_fields = {"retrieved_chunks", "conversation_history", "analysis_result", "milestone3_results"}
 
     for field in json_fields.intersection(changes):
         if changes[field] is not None:
@@ -190,6 +197,8 @@ def update_session(session_id: str, data: SessionUpdate):
         "persona",
         "difficulty",
         "conversation_history",
+        "analysis_result",
+        "milestone3_results",
     }
 
     if not set(changes).issubset(allowed_columns):

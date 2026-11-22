@@ -17,8 +17,8 @@ load_dotenv(PROJECT_ROOT / ".env")
 MODEL_NAME = "openai/gpt-oss-20b"
 
 MAX_HISTORY_MESSAGES = 12
-MAX_OUTPUT_TOKENS = 800
-MAX_RETRIES = 3
+MAX_OUTPUT_TOKENS = 250
+MAX_RETRIES = 2
 
 
 # --------------------------------------------------------
@@ -217,8 +217,10 @@ OUTPUT
             response = client.chat.completions.create(
                 model=MODEL_NAME,
                 messages=messages,
-                temperature=0.5,
+                temperature=0.4,
                 max_completion_tokens=token_limit,
+                reasoning_effort="low",
+                include_reasoning=False,
             )
 
             if not response.choices:
@@ -237,8 +239,8 @@ OUTPUT
                         "Groq reached the output-token limit "
                         f"({token_limit} tokens)."
                     )
-                    if token_limit < 1200:
-                        token_limit = 1200
+                    if token_limit < 400:
+                        token_limit = 400
                     print(
                         f"Attempt {attempt}/{MAX_RETRIES}: {last_error} "
                         f"Retrying with {token_limit} tokens."
@@ -295,7 +297,7 @@ OUTPUT
         # Short backoff for rate limits, temporary server errors,
         # connection failures, and empty model responses.
         if attempt < MAX_RETRIES:
-            time.sleep(min(2 ** (attempt - 1), 4))
+            time.sleep(1)
 
     raise RuntimeError(
         "Customer simulator could not generate a complete customer message "

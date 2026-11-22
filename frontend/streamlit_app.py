@@ -1,7 +1,6 @@
 import html
 import os
 from datetime import datetime
-
 import requests
 import streamlit as st
 
@@ -28,9 +27,13 @@ def init_state():
         "active_session": None,
         "conversation_messages": [],
         "analysis_result": {},
+        "agent_results": {},
+        "last_reply_feedback": {},
+        "reply_error": "",
         "knowledge_results": [],
         "suggested_reply": "",
         "reply_input": "",
+        "trainee_reply_input": "",
         "scenario": "A customer's parcel is seven days late and they want a refund.",
         "persona": "Frustrated customer",
         "notice": "",
@@ -79,9 +82,30 @@ def navigate_to(page_name):
 
 
 def insert_suggested_reply():
-    st.session_state["reply_input"] = st.session_state.get(
+    # This callback runs before Streamlit redraws the reply widget, so the
+    # suggested text is placed into the actual editable reply field.
+    st.session_state["trainee_reply_input"] = st.session_state.get(
         "suggested_reply", ""
     )
+    st.session_state["reply_error"] = ""
+
+
+def use_suggestion_in_composer():
+    st.session_state["trainee_reply_input"] = st.session_state.get("suggested_reply", "")
+    st.session_state["reply_error"] = ""
+
+
+def submit_simulator_reply():
+    # Run as a callback so the text-area state can safely be cleared only
+    # after the API confirms that the reply was accepted.
+    reply = str(st.session_state.get("trainee_reply_input", "")).strip()
+    try:
+        sent = send_simulator_reply(reply)
+        if sent:
+            st.session_state["trainee_reply_input"] = ""
+            st.session_state["reply_error"] = ""
+    except RuntimeError as exc:
+        st.session_state["reply_error"] = str(exc)
 
 
 def open_saved_session(session_id):
@@ -102,9 +126,33 @@ def open_saved_session(session_id):
     st.session_state.knowledge_results = (
         loaded.get("retrieved_chunks", []) or []
     )
+    st.session_state.analysis_result = loaded.get("analysis_result", {}) or {}
 
     st.session_state.mode = "Replay"
     st.session_state.active_page = "Live Coach"
+
+
+def extract_suggested_reply(payload):
+    """Read the suggested response from all supported API response shapes."""
+    if not isinstance(payload, dict):
+        return ""
+    for key in ("suggested_response", "suggested_reply", "answer", "last_answer"):
+        value = payload.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    for key in ("coaching_result", "analysis_result", "result", "session"):
+        value = payload.get(key)
+        if isinstance(value, dict):
+            found = extract_suggested_reply(value)
+            if found:
+                return found
+    turns = payload.get("milestone3_results")
+    if isinstance(turns, list) and turns:
+        for turn in reversed(turns):
+            found = extract_suggested_reply(turn)
+            if found:
+                return found
+    return ""
 
 
 def safe(value, fallback="Not available"):
@@ -140,9 +188,13 @@ def create_session(mode, scenario, persona="Frustrated customer"):
     st.session_state.active_session = created
     st.session_state.conversation_messages = []
     st.session_state.analysis_result = {}
+    st.session_state.agent_results = {}
+    st.session_state.last_reply_feedback = {}
+    st.session_state.reply_error = ""
     st.session_state.knowledge_results = []
     st.session_state.suggested_reply = ""
     st.session_state["reply_input"] = ""
+    st.session_state["trainee_reply_input"] = ""
 
     return created
 
@@ -188,12 +240,15 @@ def run_first_simulation():
                 "customer_message": message,
                 "conversation_history": history,
                 "retrieved_chunks": result.get("retrieved_knowledge", []),
+                "analysis_result": {key: result.get(key) for key in ("intent", "sentiment", "emotion", "frustration_level", "satisfaction_trend")},
             },
             timeout=20
         )
 
         st.session_state.conversation_messages = history
         st.session_state.analysis_result = result
+        st.session_state.agent_results = result
+        st.session_state.suggested_reply = extract_suggested_reply(result)
         st.session_state.knowledge_results = (
             result.get("retrieved_knowledge", []) or []
         )
@@ -203,10 +258,15 @@ def run_first_simulation():
 
 def send_simulator_reply(reply):
     sid = st.session_state.active_session_id
+    clean_reply = str(reply or "").strip()
 
     if not sid:
         st.warning("Start a new simulator session first.")
-        return
+        return False
+
+    if not clean_reply:
+        st.warning("Please type your reply before sending it.")
+        return False
 
     with st.spinner("Generating the customer's next response..."):
         result = api(
@@ -214,7 +274,7 @@ def send_simulator_reply(reply):
             "POST",
             json={
                 "session_id": sid,
-                "trainee_message": reply.strip()
+                "trainee_message": clean_reply
             },
             timeout=150
         )
@@ -222,9 +282,22 @@ def send_simulator_reply(reply):
         st.session_state.conversation_messages = (
             result.get("conversation_history", [])
         )
-
-        st.session_state.suggested_reply = ""
+        st.session_state.analysis_result = result.get("analysis_result") or {}
+        st.session_state.last_reply_feedback = result.get("previous_turn_coaching") or {}
+        st.session_state.agent_results = {
+            **(result.get("analysis_result") or {}),
+            **(result.get("coaching_result") or {}),
+            **(result.get("escalation_result") or {}),
+        }
+        st.session_state.suggested_reply = extract_suggested_reply(result)
         st.session_state.active_session = api(f"/sessions/{sid}")
+        # Some deployments return the newest coaching output only in the
+        # persisted session snapshot. Use it as a fallback so the next
+        # suggestion never silently disappears after Send.
+        if not st.session_state.suggested_reply:
+            st.session_state.suggested_reply = extract_suggested_reply(
+                st.session_state.active_session or {}
+            )
 
         latest_customer = next(
             (
@@ -255,6 +328,7 @@ def send_simulator_reply(reply):
         st.session_state.notice = (
             "Reply sent. Customer response generated."
         )
+        return True
 
 
 def send_manual_message(message):
@@ -286,21 +360,49 @@ def send_manual_message(message):
         )
 
         st.session_state.knowledge_results = result.get("results", [])
-        st.session_state.suggested_reply = result.get("answer", "")
+        st.session_state.suggested_reply = extract_suggested_reply(result)
 
+        # The Manual endpoint already runs the same intent-analysis and
+        # knowledge agents. Keep the real agent output for the analysis panel.
         st.session_state.analysis_result = {
-            "intent": "Manual message — intent analysis not returned by this endpoint",
-            "sentiment": "Not analysed",
-            "emotion": "Not analysed",
-            "frustration_level": None,
-            "satisfaction_trend": "Unknown",
+            "intent": result.get("intent", "Not available"),
+            "sentiment": result.get("sentiment", "Not available"),
+            "emotion": result.get("emotion", "Not available"),
+            "frustration_level": result.get("frustration_level"),
+            "satisfaction_trend": result.get("satisfaction_trend", "Unknown"),
         }
+        st.session_state.agent_results = result
+        st.session_state.suggested_reply = extract_suggested_reply(result)
 
         st.session_state.active_session = result.get("session", {})
 
         st.session_state.notice = (
             "Suggested response generated from retrieved knowledge."
         )
+
+
+def submit_manual_reply(reply):
+    sid = st.session_state.active_session_id
+    if not sid or not str(reply).strip():
+        st.warning("Analyse a customer message and enter a representative reply first.")
+        return
+    with st.spinner("Evaluating your response and updating escalation risk..."):
+        result = api(f"/sessions/{sid}/manual-reply", "POST", json={"reply": str(reply).strip()}, timeout=150)
+    st.session_state.active_session = result.get("session", {}) or api(f"/sessions/{sid}")
+    st.session_state.conversation_messages = result.get("conversation_history", []) or st.session_state.active_session.get("conversation_history", [])
+    st.session_state.agent_results = result
+    st.session_state.last_reply_feedback = result
+    st.session_state.analysis_result = {k: result.get(k) for k in ("intent", "sentiment", "emotion", "frustration_level", "satisfaction_trend")}
+    st.session_state.suggested_reply = extract_suggested_reply(result)
+    st.session_state.notice = "Representative response evaluated."
+
+
+def risk_details(data):
+    data = data if isinstance(data, dict) else {}
+    risk = str(data.get("escalation_risk", "Not analysed"))
+    score = data.get("escalation_score")
+    alert = bool(data.get("escalation_alert")) or risk.lower() == "high"
+    return risk, score, alert
 
 
 # ---------------------------- Styling ----------------------------
@@ -801,6 +903,155 @@ small {
 }
 
 </style>
+<style>
+/* FINAL MERGED THEME — warm ivory, plum and muted lavender; high contrast */
+:root { --ink:#29243a; --muted:#686477; --plum:#624887; --plum-dark:#493364; --line:#ddd7e7; }
+.stApp { background:radial-gradient(ellipse at 12% 0%,#f8f4fc 0%,transparent 42%),linear-gradient(135deg,#f2f0f5 0%,#ebe9f0 55%,#f4f1ed 100%) !important; color:#29243a !important; }
+.block-container { max-width:1800px !important; padding-top:1.35rem !important; }
+[data-testid="stVerticalBlockBorderWrapper"], [data-testid="stForm"],
+[data-testid="stExpander"] { background:linear-gradient(145deg,#fff 0%,#f8f6fb 100%) !important; border:1px solid #ded8e9 !important; border-radius:17px !important; box-shadow:0 5px 13px rgba(58,43,79,.08),0 12px 28px rgba(58,43,79,.06) !important; }
+[data-testid="stVerticalBlockBorderWrapper"] { padding:12px !important; }
+[data-testid="stMarkdownContainer"], [data-testid="stMarkdownContainer"] p,
+[data-testid="stMarkdownContainer"] li, label, .stCaption, [data-testid="stMetricLabel"] { color:#373148 !important; }
+h1,h2,h3,h4,strong,b { color:#352746 !important; font-weight:800 !important; }
+[data-testid="stTextInput"] input, [data-testid="stTextArea"] textarea,
+[data-testid="stSelectbox"] div[data-baseweb="select"] > div,
+[data-testid="stMultiSelect"] div[data-baseweb="select"] > div {
+ background:#fff !important; color:#29243a !important; border:1px solid #cfc6df !important; border-radius:11px !important; }
+[data-testid="stSelectbox"] *, [data-testid="stRadio"] *, [data-testid="stCheckbox"] * { color:#302940 !important; }
+[data-testid="stRadio"] [role="radiogroup"] { gap:8px !important; }
+[data-testid="stRadio"] label { background:#f5f1fa !important; border:1px solid #d8cfe6 !important; border-radius:12px !important; padding:8px 12px !important; }
+[data-testid="stRadio"] label:has(input:checked) { background:#e8def4 !important; border-color:#76599b !important; box-shadow:inset 0 0 0 1px #76599b,0 4px 10px #62488722 !important; }
+.stButton > button, [data-testid="stFormSubmitButton"] button { background:linear-gradient(135deg,#76599d,#594078) !important; color:#fff !important; border:1px solid #594078 !important; border-radius:12px !important; font-weight:800 !important; box-shadow:0 4px 0 #3f2d57,0 7px 14px rgba(65,45,87,.18) !important; transition:all .18s ease !important; }
+.stButton > button:hover, [data-testid="stFormSubmitButton"] button:hover { transform:translateY(-2px) !important; box-shadow:0 6px 0 #3f2d57,0 11px 18px rgba(65,45,87,.2) !important; }
+[data-testid="stTabs"] button { color:#4b3c60 !important; font-weight:800 !important; }
+[data-testid="stTabs"] button[aria-selected="true"] { color:#624887 !important; border-bottom:3px solid #76599d !important; }
+[data-testid="stAlert"] { border-radius:14px !important; box-shadow:0 4px 14px rgba(40,30,55,.08) !important; }
+[data-testid="stProgress"] > div > div { background:#76599d !important; }
+.bubble { box-shadow:0 4px 12px rgba(50,40,65,.08) !important; }
+.panel-head { color:#39294d !important; font-size:19px !important; font-weight:900 !important; letter-spacing:-.2px; }
+.suggestion { background:linear-gradient(135deg,#f4effa,#ebe4f4) !important; color:#2e2740 !important; border:1px solid #d6c9e5 !important; border-left:5px solid #76599d !important; border-radius:13px !important; padding:14px !important; box-shadow:0 5px 13px rgba(58,43,79,.08) !important; }
+.metric-card { background:#fff; border:1px solid #ddd5e8; border-radius:13px; padding:10px 12px; box-shadow:0 4px 12px rgba(58,43,79,.07); }
+/* Consistent, light controls: no black inactive mode/persona/scenario fields */
+[data-testid="stSelectbox"] div[data-baseweb="select"] > div { background:#fff !important; color:#302940 !important; border:1px solid #cfc6df !important; box-shadow:0 2px 7px rgba(58,43,79,.06) !important; }
+[data-testid="stSelectbox"] input, [data-testid="stSelectbox"] span, [data-testid="stSelectbox"] div { color:#302940 !important; }
+[data-testid="stRadio"] label { background:#f4f0f8 !important; color:#3a3049 !important; border:1px solid #d9d0e5 !important; }
+[data-testid="stRadio"] label:hover { background:#ebe3f4 !important; color:#30243f !important; }
+[data-testid="stRadio"] label:has(input:checked) { background:#e4d8f0 !important; color:#38264f !important; border-color:#76599d !important; }
+/* Agent workspace tabs: separate raised boxes, styled like the New Session action */
+[data-testid="stTabs"] [role="tablist"] { gap:9px !important; border-bottom:0 !important; padding:4px 2px 10px !important; }
+[data-testid="stTabs"] [role="tab"] {
+ background:linear-gradient(145deg,#fff,#f1eafa) !important;
+ color:#49365f !important; border:1px solid #d5c8e4 !important;
+ border-radius:12px !important; padding:10px 12px !important;
+ margin:0 2px 4px 0 !important; font-weight:850 !important;
+ box-shadow:0 3px 0 #d5c9e2,0 5px 11px rgba(65,45,87,.10) !important;
+ transition:all .16s ease !important;
+}
+[data-testid="stTabs"] [role="tab"]:hover {
+ background:linear-gradient(145deg,#f1e9fa,#e7dcf3) !important;
+ color:#38264f !important; transform:translateY(-1px) !important;
+ box-shadow:0 4px 0 #c7b7d9,0 7px 13px rgba(65,45,87,.13) !important;
+}
+[data-testid="stTabs"] [role="tab"][aria-selected="true"] {
+ background:linear-gradient(135deg,#76599d,#594078) !important;
+ color:#fff !important; border:1px solid #594078 !important;
+ box-shadow:0 4px 0 #3f2d57,0 7px 14px rgba(65,45,87,.18) !important;
+}
+[data-testid="stTabs"] [role="tab"][aria-selected="true"] * { color:#fff !important; }
+/* Keep selectbox fields and dropdown menus light and readable */
+[data-testid="stSelectbox"] div[data-baseweb="select"] > div {
+ background:#fff !important; color:#302940 !important; border:1px solid #cfc6df !important;
+ border-radius:12px !important; box-shadow:0 3px 0 #e3dbea,0 5px 11px rgba(65,45,87,.08) !important;
+}
+[data-baseweb="popover"] [role="listbox"], [data-baseweb="menu"],
+[data-baseweb="popover"] ul { background:#fff !important; color:#302940 !important; }
+[data-baseweb="popover"] [role="option"] { background:#fff !important; color:#302940 !important; }
+[data-baseweb="popover"] [role="option"]:hover,
+[data-baseweb="popover"] [aria-selected="true"] { background:#eee6f6 !important; color:#38264f !important; }
+/* Dashboard cards share a common baseline; pin all actions to the bottom */
+.dashboard-card-marker { flex:0 0 0 !important; }
+div[data-testid="stVerticalBlockBorderWrapper"]:has(.dashboard-card-marker) [data-testid="stVerticalBlock"] { height:100% !important; }
+div[data-testid="stVerticalBlockBorderWrapper"]:has(.dashboard-card-marker) .stButton { margin-top:auto !important; }
+/* Composer and coaching information hierarchy */
+.response-composer { background:#f7f3fb; border:1px solid #d9cde8; border-radius:14px; padding:12px; box-shadow:inset 0 1px 0 #fff,0 5px 14px rgba(58,43,79,.07); }
+.coaching-guidance { background:#f4effa; border:1px solid #d9cde8; border-left:5px solid #76599d; border-radius:12px; padding:13px 15px; margin:8px 0; color:#302940; box-shadow:0 4px 12px rgba(58,43,79,.06); }
+.coaching-alternative { background:#edf5f0; border:1px solid #cbded1; border-left:5px solid #5c9270; border-radius:12px; padding:13px 15px; margin:8px 0; color:#263b2e; }
+
+/* FINAL OVERRIDES: pastel select controls + purple-only agent tabs */
+[data-testid="stSelectbox"] [data-baseweb="select"] > div,
+[data-testid="stSelectbox"] [data-baseweb="select"] > div > div,
+[data-testid="stSelectbox"] [data-baseweb="select"] input,
+[data-testid="stSelectbox"] [data-baseweb="select"] span {
+    background-color:#f5effb !important;
+    color:#30243f !important;
+    -webkit-text-fill-color:#30243f !important;
+    border-color:#cbb9df !important;
+}
+[data-baseweb="popover"], [data-baseweb="popover"] > div,
+[data-baseweb="popover"] [data-baseweb="menu"],
+[data-baseweb="popover"] [role="listbox"],
+[data-baseweb="popover"] [role="option"],
+[data-baseweb="menu"], [role="listbox"], [role="option"] {
+    background:#fbf8ff !important;
+    color:#30243f !important;
+    -webkit-text-fill-color:#30243f !important;
+}
+[data-baseweb="popover"] [role="option"]:hover,
+[data-baseweb="popover"] [aria-selected="true"],
+[role="option"]:hover {
+    background:#e9def5 !important;
+    color:#30243f !important;
+}
+[data-testid="stTabs"] [role="tablist"] { border:0 !important; }
+[data-testid="stTabs"] [role="tab"],
+[data-testid="stTabs"] [role="tab"]:focus,
+[data-testid="stTabs"] [role="tab"]:focus-visible {
+    border-bottom:0 !important;
+    outline:0 !important;
+}
+[data-testid="stTabs"] [role="tab"]::after,
+[data-testid="stTabs"] [role="tab"]::before {
+    display:none !important;
+    border:0 !important;
+    box-shadow:none !important;
+}
+[data-testid="stTabs"] [role="tab"][aria-selected="true"] {
+    background:linear-gradient(135deg,#76599d,#594078) !important;
+    color:#fff !important;
+    border:1px solid #594078 !important;
+    border-bottom:0 !important;
+    box-shadow:0 4px 0 #3f2d57,0 7px 14px rgba(65,45,87,.18) !important;
+}
+
+
+/* BaseWeb selectbox hard override (the menu is rendered outside the widget tree) */
+div[data-baseweb="select"] > div,
+div[data-baseweb="select"] [role="combobox"],
+div[data-baseweb="select"] input,
+div[data-baseweb="select"] span {
+  background:#f5effb !important;
+  color:#30243f !important;
+  -webkit-text-fill-color:#30243f !important;
+}
+div[data-baseweb="popover"], div[data-baseweb="popover"] *,
+div[data-baseweb="menu"], div[data-baseweb="menu"] *,
+ul[role="listbox"], ul[role="listbox"] *,
+li[role="option"], div[role="option"] {
+  background-color:#fbf8ff !important;
+  color:#30243f !important;
+  -webkit-text-fill-color:#30243f !important;
+}
+div[data-baseweb="popover"] [aria-selected="true"],
+div[data-baseweb="popover"] [role="option"]:hover {
+  background-color:#e7dcf3 !important;
+}
+[data-testid="stTabs"] [role="tab"] { border-bottom:0 !important; }
+[data-testid="stTabs"] [role="tab"][aria-selected="true"] {
+  border-bottom:0 !important;
+  box-shadow:0 4px 0 #3f2d57,0 7px 14px rgba(65,45,87,.18) !important;
+}
+</style>
 """, unsafe_allow_html=True)
 
 
@@ -1099,7 +1350,7 @@ if page == "Knowledge Base":
                 "POST",
                 json={
                     "query": query,
-                    "top_k": 5
+                    "top_k": 3
                 }
             )
 
@@ -1172,91 +1423,37 @@ if page == "Session Analysis":
 st.write("")
 
 
-# ---------------------------- Mode bar ----------------------------
-
-mode_col, scenario_col, action_col = st.columns(
-    [1.35, 2.0, 1.0],
-    vertical_alignment="center"
-)
-
+# ---------------------------- Mode and session controls ----------------------------
+mode_col, persona_col, scenario_col, action_col = st.columns([1.0, 1.15, 2.0, 1.0], vertical_alignment="center")
 with mode_col:
-    st.session_state.mode = st.radio(
-        "Workspace mode",
-        ["Simulator", "Manual", "Replay"],
-        horizontal=True,
-        label_visibility="collapsed",
-        index=["Simulator", "Manual", "Replay"].index(
-            st.session_state.mode
-        )
-    )
-
+    st.session_state.mode = st.radio("Workspace mode", ["Simulator", "Manual", "Replay"], horizontal=True, label_visibility="collapsed", index=["Simulator", "Manual", "Replay"].index(st.session_state.mode))
+with persona_col:
+    personas = ["Frustrated customer", "Angry customer", "Confused customer", "Worried customer", "Calm customer"]
+    st.session_state.persona = st.selectbox("Customer persona", personas, index=personas.index(st.session_state.persona) if st.session_state.persona in personas else 0)
 with scenario_col:
+    scenario_options = [
+        "Delayed parcel — customer requests a refund",
+        "Damaged product — customer requests a replacement",
+        "Order cancellation — customer wants to cancel a shipment",
+        "Payment issue — customer was charged but order is not confirmed",
+    ]
+    chosen = st.selectbox("Select scenario", scenario_options, index=0 if "late" in st.session_state.scenario.lower() else 1 if "damage" in st.session_state.scenario.lower() else 2 if "cancel" in st.session_state.scenario.lower() else 3)
     if st.session_state.mode == "Simulator":
-        st.session_state.scenario = st.text_input(
-            "Scenario",
-            st.session_state.scenario,
-            label_visibility="collapsed",
-            placeholder="Describe the customer situation"
-        )
+        st.session_state.scenario = chosen
     else:
-        st.caption(
-            "Manual mode: enter a customer message in the conversation panel"
-        )
-
+        st.caption("Manual: enter the customer's message in the conversation panel" if st.session_state.mode == "Manual" else "Replay: choose a saved session below")
 with action_col:
     if st.session_state.mode == "Simulator":
-        if st.button(
-            "▶  New session",
-            type="primary",
-            use_container_width=True
-        ):
+        if st.button("▶ New session", type="primary", use_container_width=True):
             try:
-                run_first_simulation()
-                st.rerun()
-            except RuntimeError as e:
-                st.error(str(e))
-
+                run_first_simulation(); st.rerun()
+            except RuntimeError as e: st.error(str(e))
     elif st.session_state.mode == "Manual":
-        if st.button(
-            "＋  New session",
-            use_container_width=True
-        ):
-            try:
-                create_session(
-                    "Manual",
-                    "Manual customer conversation"
-                )
-                st.rerun()
-            except RuntimeError as e:
-                st.error(str(e))
-
+        if st.button("＋ New session", use_container_width=True):
+            try: create_session("Manual", "Manual customer conversation"); st.rerun()
+            except RuntimeError as e: st.error(str(e))
     else:
-        if st.button(
-            "↻  Refresh sessions",
-            use_container_width=True
-        ):
-            st.rerun()
-
-
-# ---------------------------- Scenario settings ----------------------------
-
-if st.session_state.mode == "Simulator":
-
-    with st.expander("Scenario settings", expanded=False):
-
-        personas = [
-            "Frustrated customer",
-            "Angry customer",
-            "Confused customer",
-            "Worried customer",
-            "Calm customer"
-        ]
-
-        st.session_state.persona = st.selectbox(
-            "Customer persona",
-            personas,
-            index=personas.index(st.session_state.persona)
-        )
+        if st.button("↻ Refresh", use_container_width=True): st.rerun()
 
 
 # ---------------------------- Replay loader ----------------------------
@@ -1285,6 +1482,25 @@ if st.session_state.mode == "Replay":
                 sid = item["id"]
 
                 loaded = api(f"/sessions/{sid}")
+                # Replay every saved customer turn through the  agents.
+                try:
+                    replay_data = api(
+                        f"/sessions/{sid}/replay/analyze",
+                        "POST",
+                        timeout=240
+                    )
+                    loaded["milestone3_results"] = replay_data.get("milestone3_results", [])
+                    if loaded["milestone3_results"]:
+                        latest = loaded["milestone3_results"][-1]
+                        st.session_state.analysis_result = latest.get("analysis_result", {})
+                        st.session_state.agent_results = {
+                            **latest.get("analysis_result", {}),
+                            **latest.get("coaching_result", {}),
+                            **latest.get("escalation_result", {}),
+                        }
+                        st.session_state.suggested_reply = extract_suggested_reply(latest)
+                except RuntimeError as replay_error:
+                    st.warning(f"Replay analysis could not run: {replay_error}")
 
                 st.session_state.active_session_id = sid
                 st.session_state.active_session = loaded
@@ -1304,6 +1520,17 @@ if st.session_state.mode == "Replay":
                 st.session_state.knowledge_results = (
                     loaded.get("retrieved_chunks", []) or []
                 )
+                if not st.session_state.agent_results:
+                    saved_turns = loaded.get("milestone3_results", []) or []
+                    if saved_turns:
+                        latest = saved_turns[-1]
+                        st.session_state.analysis_result = latest.get("analysis_result", {})
+                        st.session_state.agent_results = {
+                            **latest.get("analysis_result", {}),
+                            **latest.get("coaching_result", {}),
+                            **latest.get("escalation_result", {}),
+                        }
+                        st.session_state.suggested_reply = extract_suggested_reply(latest)
 
                 st.session_state.notice = "Saved conversation loaded."
 
@@ -1326,379 +1553,227 @@ if st.session_state.notice:
     st.session_state.notice = ""
 
 
-# ---------------------------- Three-column workspace ----------------------------
+# ---------------------------- Three-panel renderers ----------------------------
 
-chat_col, coach_col, kb_col = st.columns(
-    [1.32, .92, 1.00],
-    gap="medium"
-)
+def render_conversation_panel():
+    st.markdown('<div class="panel-head">Live Conversation</div>', unsafe_allow_html=True)
+    mode = st.session_state.mode
+    messages = st.session_state.conversation_messages or []
+    bubbles = []
+    for msg in messages:
+        if not isinstance(msg, dict):
+            continue
+        role = str(msg.get("role", "customer")).lower()
+        content = esc(msg.get("content", ""))
+        is_agent = role in ("assistant", "trainee", "agent", "representative", "user", "support_agent")
+        cls = "trainee" if is_agent else "customer"
+        label = "SUPPORT REPRESENTATIVE" if is_agent else "CUSTOMER"
+        bubbles.append(f'<div class="bubble {cls}"><div class="role">{label}</div>{content}</div>')
+    if not bubbles:
+        bubbles.append('<div style="padding:22px;text-align:center;color:#777486">Start a session or enter a customer message to begin.</div>')
+    st.markdown('<div class="chat-area">' + ''.join(bubbles) + '</div>', unsafe_allow_html=True)
 
+    if mode == "Manual":
+        customer_text = st.text_area("Customer message", key="manual_customer_message", height=82,
+                                     placeholder="Paste or type the customer's message...")
+        if st.button("Analyse customer message", type="primary", use_container_width=True, key="analyse_manual_message"):
+            try:
+                send_manual_message(customer_text)
+                st.rerun()
+            except RuntimeError as exc:
+                st.error(str(exc))
 
-# ---------------------------- Conversation ----------------------------
-
-with chat_col:
-
-    with st.container(border=True):
-
-        st.markdown(
-            '<div class="panel-head">▣ &nbsp; Conversation</div>',
-            unsafe_allow_html=True
-        )
-
-        sid = st.session_state.active_session_id
-
-        if sid:
-            st.caption(f"SESSION  ·  {sid}")
-
-        messages = st.session_state.conversation_messages
-
-        chat_html = '<div class="chat-area">'
-
-        if messages:
-            for msg in messages:
-
-                if not isinstance(msg, dict):
-                    continue
-
-                role = str(msg.get("role", "customer")).lower()
-
-                is_agent = role in (
-                    "trainee",
-                    "agent",
-                    "assistant",
-                    "support_agent"
-                )
-
-                label = "YOUR REPLY" if is_agent else "CUSTOMER"
-                cls = "trainee" if is_agent else "customer"
-
-                chat_html += (
-                    f'<div class="bubble {cls}">'
-                    f'<div class="role">{label}</div>'
-                    f'{esc(msg.get("content", ""))}'
-                    f'</div>'
-                )
-
+    if mode != "Replay":
+        st.markdown("**YOUR REPLY TO THE CUSTOMER**")
+        st.text_area("Edit your response here", key="trainee_reply_input", height=110,
+                     placeholder="Use the suggested response or write your own reply...")
+        if mode == "Simulator":
+            st.button("Send reply to customer", type="primary", use_container_width=True,
+                      key="send_simulator_reply", on_click=submit_simulator_reply)
         else:
-            chat_html += (
-                '<div style="text-align:center;padding:95px 15px;'
-                'color:#8a7b86">'
-                'Your conversation will appear here.<br>'
-                'Start a new session or load a replay.'
-                '</div>'
-            )
-
-        chat_html += '</div>'
-
-        st.markdown(
-            chat_html,
-            unsafe_allow_html=True
-        )
-
-        if st.session_state.mode == "Manual":
-
-            with st.form(
-                "manual_customer_form",
-                clear_on_submit=True
-            ):
-                manual_text = st.text_area(
-                    "Customer message",
-                    placeholder="Type or paste the customer's message...",
-                    height=90,
-                    label_visibility="collapsed"
-                )
-
-                submit_manual = st.form_submit_button(
-                    "Analyse & suggest response  ",
-                    type="primary",
-                    use_container_width=True
-                )
-
-            if submit_manual:
+            if st.button("Evaluate representative response", type="primary", use_container_width=True, key="evaluate_manual_reply"):
                 try:
-                    send_manual_message(manual_text)
+                    submit_manual_reply(st.session_state.get("trainee_reply_input", ""))
                     st.rerun()
-                except RuntimeError as e:
-                    st.error(str(e))
-
-        elif st.session_state.mode == "Simulator":
-
-            with st.form(
-                "trainee_reply_form",
-                clear_on_submit=True
-            ):
-                trainee_text = st.text_area(
-                    "Your reply",
-                    key="reply_input",
-                    placeholder="Type your response to the customer...",
-                    height=90,
-                    label_visibility="collapsed"
-                )
-
-                send = st.form_submit_button(
-                    "Send reply  ➤",
-                    type="primary",
-                    use_container_width=True,
-                    disabled=not bool(sid and messages)
-                )
-
-            if send:
-                try:
-                    send_simulator_reply(trainee_text)
-                    st.rerun()
-                except RuntimeError as e:
-                    st.error(str(e))
-
-        else:
-            st.info(
-                "Replay mode is read-only. Select a saved session above."
-            )
+                except RuntimeError as exc:
+                    st.error(str(exc))
+        if st.session_state.get("reply_error"):
+            st.error(st.session_state.reply_error)
+    else:
+        st.caption("Replay mode — conversation is read-only.")
 
 
-# ---------------------------- AI Intent & Emotion Analysis ----------------------------
+def render_coaching_panel():
+    st.markdown('<div class="panel-head">AI Coaching &amp; Response Assistant</div>', unsafe_allow_html=True)
+    suggestion = str(st.session_state.get("suggested_reply", "")).strip()
+    if suggestion:
+        st.markdown("**AI-GENERATED SUGGESTED RESPONSE**")
+        st.markdown(f'<div class="suggestion">{esc(suggestion)}</div>', unsafe_allow_html=True)
+        if st.session_state.mode != "Replay":
+            st.button("Use suggested response ↓", key="use_suggestion", use_container_width=True,
+                      on_click=use_suggestion_in_composer)
+    else:
+        st.info("A suggested response will appear here after the customer message is analysed.")
 
-with coach_col:
-
-    with st.container(border=True):
-
-        st.markdown(
-            '<div class="panel-head">'
-            '▥ &nbsp; AI Intent &amp; Emotion Analysis Agent'
-            '</div>',
-            unsafe_allow_html=True
-        )
-
-        analysis = st.session_state.analysis_result or {}
-
-        m1, m2 = st.columns(2)
-
-        with m1:
-            st.markdown(
-                f'<div class="metric">'
-                f'<div class="metric-label">Intent</div>'
-                f'<div class="metric-value">{esc(safe(analysis.get("intent")))}</div>'
-                f'</div>',
-                unsafe_allow_html=True
-            )
-
-            st.markdown(
-                f'<div class="metric">'
-                f'<div class="metric-label">Emotion</div>'
-                f'<div class="metric-value">{esc(safe(analysis.get("emotion")))}</div>'
-                f'</div>',
-                unsafe_allow_html=True
-            )
-
-        with m2:
-            st.markdown(
-                f'<div class="metric">'
-                f'<div class="metric-label">Sentiment</div>'
-                f'<div class="metric-value">{esc(safe(analysis.get("sentiment")))}</div>'
-                f'</div>',
-                unsafe_allow_html=True
-            )
-
-            frustration = analysis.get("frustration_level")
-
-            frustration_text = (
-                f"{frustration}/10"
-                if frustration is not None
-                else "Not analysed"
-            )
-
-            st.markdown(
-                f'<div class="metric">'
-                f'<div class="metric-label">Frustration level</div>'
-                f'<div class="metric-value">{esc(frustration_text)}</div>'
-                f'</div>',
-                unsafe_allow_html=True
-            )
-
-        if frustration is not None:
-            st.progress(
-                max(0, min(10, int(frustration))) / 10,
-                text=f"Customer frustration · {frustration}/10"
-            )
-
-        st.caption(
-            f"Satisfaction trend: "
-            f"{safe(analysis.get('satisfaction_trend'))}"
-        )
-
-
-    # ---------------------------- AI Coaching Assistant ----------------------------
-
-    with st.container(border=True):
-
-        st.markdown(
-            '<div class="panel-head">'
-            '&nbsp; AI Coaching Assistant'
-            '</div>',
-            unsafe_allow_html=True
-        )
-
-        suggestion = st.session_state.suggested_reply
-
-        if not suggestion:
-
-            latest_customer = next(
-                (
-                    m.get("content", "")
-                    for m in reversed(messages)
-                    if isinstance(m, dict)
-                    and m.get("role") == "customer"
-                ),
-                ""
-            )
-
-            if (
-                latest_customer
-                and st.session_state.mode == "Simulator"
-            ):
-                try:
-                    answer_data = api(
-                        "/knowledge-base/ask",
-                        "POST",
-                        json={
-                            "query": latest_customer,
-                            "top_k": 3
-                        },
-                        timeout=90
-                    )
-
-                    suggestion = answer_data.get("answer", "")
-
-                    st.session_state.suggested_reply = suggestion
-
-                    if not st.session_state.knowledge_results:
-                        st.session_state.knowledge_results = (
-                            answer_data.get("results", [])
-                        )
-
-                except RuntimeError:
-                    suggestion = (
-                        "Acknowledge the customer's concern, "
-                        "show empathy, confirm the relevant details, "
-                        "and explain the next step using company policy."
-                    )
-
+    # Coaching runs immediately after every customer message, before the trainee replies.
+    # Prefer the latest explicit reply evaluation, then fall back to the live agent output.
+    feedback = st.session_state.get("last_reply_feedback", {}) or {}
+    live_agents = st.session_state.get("agent_results", {}) or {}
+    feedback = feedback or live_agents
+    coaching = feedback.get("coaching_result", feedback.get("coaching", feedback)) if isinstance(feedback, dict) else {}
+    if isinstance(coaching, dict) and coaching:
+        st.markdown("**RESPONSE QUALITY SCORECARD**")
+        scores = coaching.get("scores") or coaching.get("evaluation") or coaching.get("criteria") or coaching.get("dimension_scores") or {}
+        aliases = {"tone":("tone","tone_score"),"clarity":("clarity","clarity_score"),"professionalism":("professionalism","professionalism_score"),"empathy":("empathy","empathy_score"),"helpfulness":("helpfulness","helpfulness_score")}
+        cols = st.columns(5)
+        for col, (label, keys) in zip(cols, aliases.items()):
+            value = next((scores.get(k) for k in keys if isinstance(scores,dict) and scores.get(k) is not None), None)
+            if value is None: value = next((coaching.get(k) for k in keys if coaching.get(k) is not None), None)
+            with col:
+                st.markdown('<div class="metric-card">', unsafe_allow_html=True)
+                st.metric(label.title(), safe(value, "—"))
+                st.markdown('</div>', unsafe_allow_html=True)
+        field_groups = [
+            ("Overall assessment",("overall_feedback","overall_assessment","evaluation_summary","feedback","coaching_feedback","tone_feedback")),
+            ("What you did well",("strengths","positive_points","what_went_well")),
+            ("What to improve",("areas_to_improve","weaknesses","improvement_areas","gaps")),
+            ("How to handle this customer",("customer_handling_plan","handling_steps","recommended_actions","how_to_handle")),
+            ("Coaching guidance",("coaching_guidance","coaching_tip","guidance","recommendation","next_step")),
+            ("Actionable improvement tips",("improvement_tips","suggestions","tips","coaching_tips","action_items")),
+            ("Stronger alternative response",("better_alternative","suggested_rewrite","rewritten_response","improved_response")),
+        ]
+        for title, keys in field_groups:
+            value = next((coaching.get(k) for k in keys if coaching.get(k) not in (None, "", [], {})), None)
+            if value is None:
+                continue
+            if title == "Coaching guidance":
+                st.markdown(f'<div class="coaching-guidance"><b>✦ {title}</b><br>{esc(value)}</div>', unsafe_allow_html=True)
+            elif title == "Stronger alternative response":
+                st.markdown(f'<div class="coaching-alternative"><b>✓ {title}</b><br>{esc(value)}</div>', unsafe_allow_html=True)
             else:
-                suggestion = (
-                    "Your suggested response will appear here "
-                    "after a customer message is analysed."
-                )
-
-        st.markdown(
-            f'<div class="suggestion" style="padding:11px;font-size:13px">'
-            f'<div style="font-weight:800;margin-bottom:6px">'
-            f'💡 Suggested response'
-            f'</div>'
-            f'{esc(suggestion)}'
-            f'</div>',
-            unsafe_allow_html=True
-        )
-
-        if (
-            st.session_state.mode != "Replay"
-            and st.session_state.suggested_reply
-        ):
-            st.button(
-                "＋ Insert suggestion into reply",
-                use_container_width=True,
-                on_click=insert_suggested_reply
-            )
-
-        with st.expander(
-            "AI Coaching approach",
-            expanded=False
-        ):
-            for point in [
-                "Acknowledge the customer's concern",
-                "Show empathy and take ownership",
-                "Offer a clear, policy-aligned next step"
-            ]:
-                st.markdown(
-                    f"<div style='padding:4px 0;color:#4c694f'>"
-                    f"✓ &nbsp; {point}"
-                    f"</div>",
-                    unsafe_allow_html=True
-                )
+                st.markdown(f"**{title}**")
+                if isinstance(value, (list,tuple)):
+                    for item in value: st.markdown(f"- {item}")
+                elif isinstance(value, dict):
+                    for k,v in value.items(): st.markdown(f"- **{str(k).replace('_',' ').title()}:** {v}")
+                else: st.write(value)
+    elif feedback:
+        st.info("The coaching agent returned feedback, but its fields need mapping to the scorecard.")
+        with st.expander("View returned coaching data"):
+            st.json(feedback)
+    else:
+        st.caption("After you submit a representative reply, the coaching agent evaluates tone, clarity, professionalism, empathy and helpfulness, then provides strengths, improvement guidance and a stronger alternative.")
 
 
-# ---------------------------- Knowledge Reference ----------------------------
+def render_knowledge_panel():
+    st.markdown("**Retrieved policy references**")
+    results = st.session_state.knowledge_results or []
+    if not results:
+        st.info("Relevant knowledge-base passages will appear here after analysis.")
+        return
+    for index, item in enumerate(results[:5], 1):
+        if not isinstance(item, dict):
+            st.write(item)
+            continue
+        source = item.get("source") or item.get("filename") or item.get("metadata", {}).get("source") if isinstance(item.get("metadata", {}), dict) else item.get("source")
+        content = item.get("text") or item.get("content") or item.get("page_content") or item.get("chunk")
+        with st.expander(f"{index}. {safe(source, 'Knowledge reference')}", expanded=index == 1):
+            st.write(safe(content))
 
-with kb_col:
 
-    with st.container(border=True):
+# ---------------------------- Live Support Console ----------------------------
+analysis = st.session_state.analysis_result or {}
+agent_data = st.session_state.agent_results or {}
+reply_feedback = st.session_state.last_reply_feedback or {}
+messages = st.session_state.conversation_messages or []
+sid = st.session_state.active_session_id
+suggestion = str(st.session_state.get("suggested_reply", "")).strip()
 
-        st.markdown(
-            '<div class="panel-head">'
-            '▤ &nbsp; Knowledge Reference'
-            '</div>',
-            unsafe_allow_html=True
-        )
+risk_source = {**analysis, **agent_data}
+risk, risk_score, high_alert = risk_details(risk_source)
+if high_alert:
+    st.error(f"🚨 HIGH ESCALATION RISK{f' — {risk_score}/100' if risk_score is not None else ''}. {safe(risk_source.get('escalation_reason'), 'Immediate review recommended.')}  Recommended action: {safe(risk_source.get('intervention'), 'Escalate to a supervisor for review.')}")
+elif risk.lower() == "medium":
+    st.warning(f"⚠️ Medium escalation risk{f' — {risk_score}/100' if risk_score is not None else ''}. Monitor the conversation closely.")
 
-        results = st.session_state.knowledge_results or []
-
-        if results:
-
-            st.markdown(
-                f"**{len(results)} relevant passage(s) retrieved**"
-            )
-
-            for i, item in enumerate(results[:3], 1):
-
-                if not isinstance(item, dict):
-                    continue
-
-                source = safe(
-                    item.get("source")
-                    or item.get("filename")
-                    or item.get("file_name"),
-                    "Knowledge base"
-                )
-
-                content = safe(
-                    item.get("text")
-                    or item.get("content")
-                    or item.get("document"),
-                    "Passage text unavailable"
-                )
-
-                score = item.get(
-                    "relevance_score",
-                    item.get("score")
-                )
-
-                score_line = (
-                    f" · relevance {score}"
-                    if score is not None
-                    else ""
-                )
-
-                st.markdown(
-                    f'<div class="policy">'
-                    f'<b>▧ &nbsp; {esc(source)}</b>'
-                    f'<div style="font-size:11px;color:#8a7784;'
-                    f'margin:4px 0 8px">'
-                    f'SOURCE {i}{esc(score_line)}'
-                    f'</div>'
-                    f'<div style="font-size:13px;line-height:1.5">'
-                    f'{esc(content[:650])}'
-                    f'</div>'
-                    f'</div>',
-                    unsafe_allow_html=True
-                )
-
+left, centre, right = st.columns([1.0, 1.15, 1.0], gap="medium")
+with left: render_conversation_panel()
+with centre: render_coaching_panel()
+with right:
+    st.markdown("### Agent Workspace")
+    knowledge_tab, intent_tab, escalation_tab = st.tabs(["Knowledge Agent", "Intent & Emotion", "Escalation Monitor"])
+    with knowledge_tab: render_knowledge_panel()
+    with intent_tab:
+        st.markdown("**Customer intent and emotional state**")
+        st.markdown(f"**Primary intent:** {safe(analysis.get('intent'))}")
+        st.markdown(f"**Sentiment:** {safe(analysis.get('sentiment'))}")
+        st.markdown(f"**Detected emotion:** {safe(analysis.get('emotion'))}")
+        frustration = analysis.get("frustration_level")
+        if frustration is not None:
+            try:
+                fscore = max(0, min(10, float(frustration)))
+                st.markdown(f"**Frustration level · {fscore:g}/10**")
+                st.progress(fscore / 10)
+                if fscore >= 8: st.error("Very high frustration: acknowledge the impact, avoid scripted language, clarify ownership and consider supervisor support.")
+                elif fscore >= 5: st.warning("Elevated frustration: respond with empathy, explain the next action and give a clear timeframe.")
+                else: st.success("Low-to-moderate frustration: continue with clear, proactive and policy-grounded support.")
+            except (TypeError, ValueError):
+                st.write(f"**Frustration level:** {frustration}/10")
+        trend = safe(analysis.get("satisfaction_trend"), "Unknown")
+        st.markdown(f"**Satisfaction trend:** {trend}")
+        st.markdown("**Satisfaction journey scale**")
+        st.caption("1–3 · Very dissatisfied  |  4–6 · Neutral / uncertain  |  7–8 · Satisfied  |  9–10 · Very satisfied")
+        trend_lower = trend.lower()
+        if any(w in trend_lower for w in ("improv", "increas", "positive", "satisfied", "upward")):
+            st.success("Customer satisfaction appears to be improving. Maintain the helpful approach and confirm that the resolution meets expectations.")
+        elif any(w in trend_lower for w in ("declin", "wors", "negative", "dissatisfied", "downward")):
+            st.warning("Customer satisfaction appears to be declining. Reassess the unresolved issue, acknowledge any delay and offer a concrete next step.")
         else:
-            st.markdown(
-                '<div class="policy" style="text-align:center;'
-                'padding:40px 12px;color:#827581">'
-                'Retrieved policy passages will appear here '
-                'when a customer message is processed.'
-                '</div>',
-                unsafe_allow_html=True
-            )
+            st.info("Trend is not yet clear. Re-check the customer's tone after the next representative response.")
+        st.markdown("**Recommended agent action**")
+        st.write("Acknowledge the customer's main concern, match the response tone to their emotional state, use the relevant policy guidance and state the next action with a realistic timeframe.")
+    with escalation_tab:
+        st.markdown("**Escalation risk assessment**")
+        if high_alert: st.error(f"🚨 HIGH RISK ALERT — {safe(risk_score)}/100")
+        elif risk.lower() == "medium": st.warning(f"⚠️ MEDIUM RISK — {safe(risk_score)}/100")
+        else: st.success(f"Risk level: {risk}")
+        if risk_score is not None:
+            try: st.progress(max(0, min(100, int(float(risk_score)))) / 100)
+            except (TypeError, ValueError): pass
+        st.markdown(f"**Risk score:** {safe(risk_score, 'Not provided')} / 100")
+        fields = [
+            ("Reason for risk",("escalation_reason","risk_reason","reason","risk_explanation")),
+            ("Risk indicators detected",("risk_factors","risk_indicators","trigger_signals","signals")),
+            ("Customer impact",("customer_impact","impact_assessment","potential_impact")),
+            ("Recommended intervention",("intervention","recommended_intervention","recommended_action","action")),
+            ("Escalation destination",("escalation_team","escalate_to","recommended_team","owner")),
+            ("Urgency / response timeframe",("urgency","priority","response_timeframe","sla")),
+            ("Preventive next step",("preventive_action","next_step","follow_up_action")),
+        ]
+        shown = set()
+        for title, keys in fields:
+            value = next((risk_source.get(k) for k in keys if risk_source.get(k) not in (None, "", [], {})), None)
+            if value is not None:
+                shown.update(keys)
+                st.markdown(f"**{title}**")
+                if isinstance(value, (list,tuple)):
+                    for item in value: st.markdown(f"- {item}")
+                elif isinstance(value, dict): st.json(value)
+                else: st.write(value)
+        reason_value = next((risk_source.get(k) for k in ("escalation_reason","risk_reason","reason","risk_explanation") if risk_source.get(k) not in (None, "", [], {})), None)
+        intervention_value = next((risk_source.get(k) for k in ("intervention","recommended_intervention","recommended_action","action") if risk_source.get(k) not in (None, "", [], {})), None)
+        if not shown:
+            st.info("The escalation agent has not returned its explanation or intervention details yet.")
+        if risk.lower() == "high":
+            st.error("Immediate supervisor review is recommended. Prioritise customer acknowledgement, take ownership of the issue, avoid promising an unverified outcome, and provide a specific follow-up commitment.")
+        elif risk.lower() == "medium":
+            st.warning("Monitor the next customer response closely. Use empathetic language, clarify the unresolved point and provide a time-bound update before frustration increases.")
+        else:
+            st.info("Continue normal handling while monitoring for repeated contact, unresolved policy exceptions, explicit cancellation threats or increasing frustration.")
+        with st.expander("How to interpret the risk score", expanded=False):
+            st.markdown("**0–30 · Low:** routine handling with clear updates.  **31–69 · Medium:** proactive follow-up and close monitoring.  **70–100 · High:** prioritise intervention and supervisor review. The agent's returned risk level and score remain the source of truth when available.")
+        with st.expander("Raw escalation agent output", expanded=False):
+            st.json(risk_source)
 
 
 # ---------------------------- Full-width session summary ----------------------------
@@ -1760,11 +1835,18 @@ with st.expander(
             )
 
             st.session_state.active_session = loaded
-
             st.session_state.conversation_messages = (
                 loaded.get("conversation_history", []) or []
             )
-
+            st.session_state.analysis_result = loaded.get("analysis_result", {}) or {}
+            saved_turns = loaded.get("milestone3_results", []) or []
+            if saved_turns:
+                latest = saved_turns[-1]
+                st.session_state.agent_results = {
+                    **latest.get("analysis_result", {}),
+                    **latest.get("coaching_result", {}),
+                    **latest.get("escalation_result", {}),
+                }
             st.rerun()
 
         except RuntimeError as e:

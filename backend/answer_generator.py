@@ -159,15 +159,24 @@ REFUNDS, REPLACEMENTS, AND RETURN LABELS:
    authorize refunds, replacements, or other company decisions.
 
 WRONG-ITEM COMPLAINTS:
-9. Empathize with the customer and ask for their order number,
-   what they ordered, and what they actually received.
-10. Request photos only when needed and through an approved
-    upload channel. Never invent a website, button, or upload
-    location that the evidence does not identify.
-11. Do not promise a return label, replacement, or refund before
-    the case has been reviewed against the applicable policy.
+9. Ask only for information that is genuinely missing. Check the full
+   conversation history first: if the customer has already shared an
+   order number or explained the item mismatch, do not ask again.
+10. Request photos only when needed and through an approved upload
+    channel identified in the evidence. Never invent an upload process.
+11. Do not promise a return label, replacement, or refund before the
+    case has been reviewed against the applicable policy.
 
-Keep responses concise, empathetic, professional, and conversational.
+STYLE AND LENGTH:
+12. Keep the reply short: usually 1-3 sentences and no more than about
+    45 words unless the customer needs several steps explained.
+13. Do not repeat stock phrases such as repeated apologies,
+    acknowledgements, or requests for an order ID.
+14. Use the conversation history. Ask one focused follow-up question
+    only when an essential detail is missing; otherwise give the next
+    useful step directly. Avoid long paragraphs, unnecessary summaries,
+    and repeating information the customer already provided.
+
 Answer general questions normally, but never present unsupported
 company-specific information as fact.
 """
@@ -204,8 +213,14 @@ Retrieved evidence (may be empty or irrelevant):
 Write the next helpful conversational response.
 
 Mandatory requirements:
-- Ask for the order number and what the customer ordered versus received
-  when handling a wrong-item complaint.
+- Read the conversation history before asking questions. For a wrong-item
+  complaint, ask only for missing details (order number, item ordered, or
+  item received). Never ask again for details already provided.
+- Keep the reply to 1-3 short sentences (about 45 words maximum), unless
+  more detail is essential. Do not write a long paragraph.
+- Avoid repetitive apologies, generic filler, repeated acknowledgements,
+  and repeated requests for the order ID. Ask at most one focused
+  follow-up question.
 - Never promise that a refund, replacement, or return label will be
   approved, issued, or provided.
 - Explain that the case must be reviewed against the applicable policy
@@ -232,14 +247,21 @@ Return only the customer-facing response."""
         ],
         temperature=0.25,
         max_completion_tokens=1400,
+        # GPT-OSS can spend tokens on internal reasoning. We only need
+        # the customer-facing reply in message.content.
+        reasoning_effort="low",
+        include_reasoning=False,
     )
 
-    answer = (response.choices[0].message.content or "").strip()
+    choice = response.choices[0]
+    answer = (choice.message.content or "").strip()
 
     if not answer:
-        answer = (
-            "I'm sorry, I couldn't prepare a response just now. "
-            "Please try again."
+        # Do not silently disguise an empty model response as a valid reply.
+        finish_reason = getattr(choice, "finish_reason", "unknown")
+        raise RuntimeError(
+            "Groq returned an empty customer-facing answer "
+            f"(finish_reason={finish_reason}). Check Groq model/API response."
         )
 
     return {

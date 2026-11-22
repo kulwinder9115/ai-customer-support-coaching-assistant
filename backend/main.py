@@ -6,8 +6,11 @@ files are intentionally not modified by this module.
 """
 from backend.intent_agent import analyze_customer
 from backend.knowledge_agent import recommend_knowledge
+from backend.coaching_agent import coach_interaction
+from backend.escalation_agent import monitor_escalation
 from contextlib import asynccontextmanager
 from pathlib import Path
+from datetime import datetime, timezone
 
 from fastapi import FastAPI, File, HTTPException, Query, UploadFile
 from fastapi.exceptions import RequestValidationError
@@ -159,6 +162,145 @@ class AnalyzeRequest(BaseModel):
             raise ValueError("Customer message cannot be empty.")
         return value
 
+
+# -------------------- Milestone 3 shared pipeline --------------------
+
+def run_milestone3(customer_message: str, conversation_history=None,
+                   trainee_response: str = "") -> dict:
+    """Run each analysis agent independently so one failure is isolated."""
+    history = list(conversation_history or [])
+    state = {
+        "customer_message": customer_message,
+        "conversation_history": history,
+        "trainee_response": trainee_response,
+        "intent": "General Enquiry",
+        "sentiment": "Neutral",
+        "emotion": "Neutral",
+        "frustration_level": 0,
+        "satisfaction_trend": "Unknown",
+        "retrieved_knowledge": [],
+    }
+    errors = []
+
+    try:
+        state.update(analyze_customer(state))
+    except Exception as exc:
+        errors.append({"agent": "Intent & Sentiment Agent", "error": str(exc)})
+        # Keep the rest of the pipeline running with a conservative fallback.
+        lowered = customer_message.lower()
+        if any(term in lowered for term in ("angry", "furious", "unacceptable", "ridiculous")):
+            state.update({"sentiment": "Negative", "emotion": "Frustrated", "frustration_level": 8})
+        elif any(term in lowered for term in ("late", "delay", "refund", "complaint", "not received")):
+            state.update({"sentiment": "Negative", "emotion": "Concerned", "frustration_level": 5})
+
+    try:
+        state.update(recommend_knowledge(state))
+    except Exception as exc:
+        errors.append({"agent": "Knowledge Recommendation Agent", "error": str(exc)})
+        state["retrieved_knowledge"] = []
+
+    try:
+        state.update(coach_interaction(state))
+    except Exception as exc:
+        errors.append({"agent": "Coaching Agent", "error": str(exc)})
+        state.update({
+            "suggested_response": (
+                "I understand your concern, and I'm sorry for the inconvenience. "
+                "Let me review the details and confirm the next step using the "
+                "applicable company policy."
+            ),
+            "suggested_response_sources": [],
+            "tone_feedback": "Coaching evaluation could not be completed. Use an empathetic, clear and policy-grounded response.",
+            "tone_score": 0,
+            "clarity_score": 0,
+            "professionalism_score": 0,
+            "empathy_score": 0,
+            "helpfulness_score": 0,
+            "coaching_guidance": "Acknowledge the concern, take ownership, verify the order details and explain the next confirmed policy-based step.",
+            "strengths": [],
+            "areas_to_improve": ["The coaching model did not complete; review the representative reply manually."],
+            "customer_handling_plan": ["Acknowledge the customer's frustration.", "Verify the order and parcel details.", "Check the wrong-item/replacement policy.", "Explain the confirmed next step and timeframe."],
+            "recommended_actions": ["Check the order ID, parcel label and received-item evidence before confirming a remedy."],
+            "improved_response": "",
+            "communication_score": 0,
+            "coaching_tips": [
+                "Acknowledge the customer's concern.",
+                "Explain the next step clearly.",
+                "Do not promise an outcome that has not been confirmed by policy.",
+            ],
+            "evaluated_response": trainee_response or "",
+            "evaluation_target": "trainee_reply" if trainee_response else "suggested_response",
+        })
+
+    try:
+        state.update(monitor_escalation(state))
+    except Exception as exc:
+        errors.append({"agent": "Escalation Risk Monitor", "error": str(exc)})
+        state.update({
+            "escalation_risk": "Medium",
+            "escalation_score": 40,
+            "escalation_reason": "Risk calculation could not be completed.",
+            "intervention": "Review the conversation manually and monitor customer frustration.",
+            "escalation_alert": False,
+            "escalation_threshold": 65,
+        })
+
+    state["agent_errors"] = errors
+    state["analyzed_at"] = datetime.now(timezone.utc).isoformat()
+    return state
+
+
+def _persist_milestone3(session_id: str, session: dict, result: dict,
+                        conversation_history: list, customer_message: str):
+    """Append a complete per-customer-turn result without losing earlier turns."""
+    saved = list(session.get("milestone3_results") or [])
+    turn = {
+        "customer_message": customer_message,
+        "trainee_response": result.get("trainee_response", ""),
+        "analyzed_at": result.get("analyzed_at"),
+        "analysis_result": {
+            key: result.get(key) for key in (
+                "intent", "sentiment", "emotion", "frustration_level",
+                "satisfaction_trend",
+            )
+        },
+        "coaching_result": {
+            key: result.get(key) for key in (
+                "suggested_response", "suggested_response_sources",
+                "tone_feedback", "tone_score", "clarity_score", "professionalism_score",
+                "empathy_score", "helpfulness_score", "coaching_guidance", "strengths", "areas_to_improve", "customer_handling_plan", "recommended_actions",
+                "improved_response", "communication_score", "coaching_tips",
+                "evaluated_response", "evaluation_target",
+            )
+        },
+        "escalation_result": {
+            key: result.get(key) for key in (
+                "escalation_risk", "escalation_score", "escalation_reason",
+                "intervention", "escalation_alert", "escalation_threshold",
+            )
+        },
+        "retrieved_knowledge": result.get("retrieved_knowledge", []),
+        "agent_errors": result.get("agent_errors", []),
+    }
+    saved.append(turn)
+    analysis_snapshot = {
+        **turn["analysis_result"],
+        **turn["coaching_result"],
+        **turn["escalation_result"],
+    }
+    return update_session(
+        session_id,
+        SessionUpdate(
+            customer_message=customer_message,
+            conversation_history=conversation_history,
+            retrieved_chunks=result.get("retrieved_knowledge", []),
+            last_answer=result.get("suggested_response", ""),
+            analysis_result=analysis_snapshot,
+            milestone3_results=saved,
+        ),
+    )
+
+
 # -------------------- Basic status --------------------
 
 @app.get("/")
@@ -174,84 +316,48 @@ def health():
 # -------------------- Three-agent LangGraph workflow --------------------
 @app.post("/analyze")
 def analyze_manual_message(request: AnalyzeRequest):
-    """Analyse a manually entered customer message."""
+    """Run intent, knowledge, coaching and escalation agents for a message."""
+    result = run_milestone3(request.customer_message, [])
+    keys = (
+        "intent", "sentiment", "emotion", "frustration_level", "satisfaction_trend",
+        "retrieved_knowledge", "suggested_response", "suggested_response_sources",
+        "tone_feedback",  "tone_score", "clarity_score", "professionalism_score",
+                "empathy_score", "helpfulness_score", "coaching_guidance", "strengths", "areas_to_improve", "customer_handling_plan", "recommended_actions",
+                "improved_response", "communication_score",
+        "coaching_tips", "escalation_risk", "escalation_score", "escalation_reason",
+        "intervention", "escalation_alert", "escalation_threshold", "agent_errors",
+    )
+    return {"customer_message": request.customer_message, **{key: result.get(key) for key in keys}}
 
-    try:
-        state = {
-            "customer_message": request.customer_message,
-            "conversation_history": [],
-            "intent": "",
-            "sentiment": "",
-            "emotion": "",
-            "frustration_level": 0,
-            "satisfaction_trend": "Unknown",
-            "retrieved_knowledge": [],
-        }
 
-        # Run intent and sentiment analysis
-        analysis_result = analyze_customer(state)
-        state.update(analysis_result)
-
-        # Retrieve relevant policy knowledge
-        knowledge_result = recommend_knowledge(state)
-        state.update(knowledge_result)
-
-        return {
-            "customer_message": request.customer_message,
-            "intent": state.get("intent", ""),
-            "sentiment": state.get("sentiment", ""),
-            "emotion": state.get("emotion", ""),
-            "frustration_level": state.get("frustration_level", 0),
-            "satisfaction_trend": state.get(
-                "satisfaction_trend", "Unknown"
-            ),
-            "retrieved_knowledge": state.get(
-                "retrieved_knowledge", []
-            ),
-        }
-
-    except Exception as exc:
-        raise HTTPException(
-            status_code=500,
-            detail=f"Manual analysis failed: {str(exc)}",
-        ) from exc
-        
 @app.post("/simulate")
 def simulate_customer(request: CustomerRequest):
-    """Run customer simulation -> intent/sentiment analysis -> knowledge agent."""
+    """Run the complete simulator -> intent -> knowledge -> coaching -> escalation graph."""
     try:
         initial_state = {
-            "session_id": request.session_id,
-            "mode": request.mode,
-            "scenario": request.scenario,
-            "persona": request.persona,
+            "session_id": request.session_id, "mode": request.mode,
+            "scenario": request.scenario, "persona": request.persona,
             "conversation_history": request.conversation_history,
-            "customer_message": "",
-            "intent": "",
-            "sentiment": "",
-            "emotion": "",
-            "frustration_level": 0,
-            "satisfaction_trend": "Unknown",
+            "customer_message": "", "trainee_response": "",
+            "intent": "", "sentiment": "", "emotion": "",
+            "frustration_level": 0, "satisfaction_trend": "Unknown",
             "retrieved_knowledge": [],
         }
         result = support_graph.invoke(initial_state)
-        return {
-            "session_id": result.get("session_id", request.session_id),
-            "mode": result.get("mode", request.mode),
-            "scenario": result.get("scenario", request.scenario),
-            "customer_message": result.get("customer_message", ""),
-            "intent": result.get("intent", ""),
-            "sentiment": result.get("sentiment", ""),
-            "emotion": result.get("emotion", ""),
-            "frustration_level": result.get("frustration_level"),
-            "satisfaction_trend": result.get("satisfaction_trend", "Unknown"),
-            "retrieved_knowledge": result.get("retrieved_knowledge", []),
-        }
+        keys = (
+            "session_id", "mode", "scenario", "customer_message", "intent",
+            "sentiment", "emotion", "frustration_level", "satisfaction_trend",
+            "retrieved_knowledge", "suggested_response", "suggested_response_sources",
+            "tone_feedback",  "tone_score", "clarity_score", "professionalism_score",
+                "empathy_score", "helpfulness_score", "coaching_guidance", "strengths", "areas_to_improve", "customer_handling_plan", "recommended_actions",
+                "improved_response", "communication_score",
+            "coaching_tips", "escalation_risk", "escalation_score",
+            "escalation_reason", "intervention", "escalation_alert",
+            "escalation_threshold",
+        )
+        return {key: result.get(key) for key in keys}
     except Exception as exc:
-        raise HTTPException(
-            status_code=500,
-            detail=f"Customer simulation workflow failed: {str(exc)}",
-        ) from exc
+        raise HTTPException(status_code=500, detail=f"Customer simulation workflow failed: {str(exc)}") from exc
 
 
 # -------------------- Knowledge base / RAG --------------------
@@ -381,104 +487,106 @@ def update_saved_session(session_id: str, request: SessionUpdate):
 
 @app.post("/sessions/{session_id}/manual-answer")
 def answer_manual_session(session_id: str, request: ManualAnswerRequest):
-    """Analyse a customer message and prepare a suggestion without sending it."""
+    """Analyse a customer message and prepare response, coaching and risk results."""
     session = get_session(session_id)
     if session is None:
         raise HTTPException(status_code=404, detail="Saved session not found.")
     if session["mode"] != "Manual":
         raise HTTPException(status_code=400, detail="Manual answers are only available in Manual mode.")
-
-    try:
-        previous_history = list(session.get("conversation_history") or [])
-        state = {
-            "customer_message": request.question,
-            "conversation_history": previous_history,
-            "intent": "",
-            "sentiment": "",
-            "emotion": "",
-            "frustration_level": 0,
-            "satisfaction_trend": "Unknown",
-            "retrieved_knowledge": [],
-        }
-
-        analysis = analyze_customer(state)
-        state.update(analysis)
-
-        knowledge = recommend_knowledge(state)
-        state.update(knowledge)
-        matches = state.get("retrieved_knowledge", []) or []
-
-        # The generated answer remains a suggestion, not a sent trainee turn.
-        answer_result = generate_answer(
-            request.question,
-            matches,
-            history=previous_history,
-        )
-        suggested_answer = answer_result.get("answer", "")
-
-        updated = update_session(
-            session_id,
-            SessionUpdate(
-                customer_message=request.question,
-                last_answer=suggested_answer,
-                retrieved_chunks=matches,
-                conversation_history=state.get("conversation_history", previous_history),
-            ),
-        )
-
-        return {
-            "session_id": session_id,
-            "mode": "Manual",
-            "question": request.question,
-            "intent": state.get("intent", ""),
-            "sentiment": state.get("sentiment", ""),
-            "emotion": state.get("emotion", ""),
-            "frustration_level": state.get("frustration_level", 0),
-            "satisfaction_trend": state.get("satisfaction_trend", "Unknown"),
-            "results": matches,
-            "result_count": len(matches),
-            "answer": suggested_answer,
-            "sources": answer_result.get("sources", []),
-            "session": updated,
-        }
-    except RuntimeError as exc:
-        raise HTTPException(status_code=503, detail=str(exc)) from exc
-    except ValueError as exc:
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
-    except Exception as exc:
-        raise HTTPException(status_code=502, detail="Manual analysis and suggestion failed. Check backend logs.") from exc
+    previous_history = list(session.get("conversation_history") or [])
+    updated_history = previous_history + [{"role": "customer", "content": request.question}]
+    result = run_milestone3(request.question, updated_history)
+    updated = _persist_milestone3(session_id, session, result, updated_history, request.question)
+    return {
+        "session_id": session_id, "mode": "Manual", "question": request.question,
+        "intent": result.get("intent"), "sentiment": result.get("sentiment"),
+        "emotion": result.get("emotion"), "frustration_level": result.get("frustration_level"),
+        "satisfaction_trend": result.get("satisfaction_trend"),
+        "results": result.get("retrieved_knowledge", []),
+        "result_count": len(result.get("retrieved_knowledge", [])),
+        "answer": result.get("suggested_response", ""),
+        "sources": result.get("suggested_response_sources", []),
+        "suggested_response": result.get("suggested_response", ""),
+        "tone_feedback": result.get("tone_feedback", ""),
+        "tone_score": result.get("tone_score", 0),
+        "clarity_score": result.get("clarity_score", 0),
+        "professionalism_score": result.get("professionalism_score", 0),
+        "empathy_score": result.get("empathy_score", 0),
+        "helpfulness_score": result.get("helpfulness_score", 0),
+        "coaching_guidance": result.get("coaching_guidance", ""),
+        "strengths": result.get("strengths", []),
+        "areas_to_improve": result.get("areas_to_improve", []),
+        "customer_handling_plan": result.get("customer_handling_plan", []),
+        "recommended_actions": result.get("recommended_actions", []),
+        "improved_response": result.get("improved_response", ""),
+        "communication_score": result.get("communication_score", 0),
+        "coaching_tips": result.get("coaching_tips", []),
+        "escalation_risk": result.get("escalation_risk", "Medium"),
+        "escalation_score": result.get("escalation_score", 0),
+        "escalation_reason": result.get("escalation_reason", ""),
+        "intervention": result.get("intervention", ""),
+        "escalation_alert": result.get("escalation_alert", False),
+        "agent_errors": result.get("agent_errors", []), "session": updated,
+    }
 
 
 @app.post("/sessions/{session_id}/manual-reply")
 def save_manual_reply(session_id: str, request: ManualReplyRequest):
-    """Save a trainee reply only after the user explicitly chooses to send it."""
+    """Save and evaluate the trainee reply for tone, clarity and risk."""
     session = get_session(session_id)
     if session is None:
         raise HTTPException(status_code=404, detail="Saved session not found.")
     if session["mode"] != "Manual":
         raise HTTPException(status_code=400, detail="Manual replies are only available in Manual mode.")
-
     history = list(session.get("conversation_history") or [])
     if not history or history[-1].get("role") != "customer":
-        raise HTTPException(
-            status_code=409,
-            detail="Analyse a customer message before sending a reply.",
-        )
-
-    history.append({"role": "trainee", "content": request.reply.strip()})
-    updated = update_session(
-        session_id,
-        SessionUpdate(
-            last_answer=request.reply.strip(),
-            conversation_history=history,
-        ),
-    )
+        raise HTTPException(status_code=409, detail="Analyse a customer message before sending a reply.")
+    customer_message = str(history[-1].get("content", ""))
+    reply = request.reply.strip()
+    history_with_reply = history + [{"role": "trainee", "content": reply}]
+    result = run_milestone3(customer_message, history, trainee_response=reply)
+    saved = list(session.get("milestone3_results") or [])
+    if saved and saved[-1].get("customer_message") == customer_message:
+        saved[-1]["trainee_response"] = reply
+        saved[-1]["coaching_result"] = {key: result.get(key) for key in (
+            "suggested_response", "suggested_response_sources", "tone_feedback",
+             "tone_score", "clarity_score", "professionalism_score",
+                "empathy_score", "helpfulness_score", "coaching_guidance", "strengths", "areas_to_improve", "customer_handling_plan", "recommended_actions",
+                "improved_response", "communication_score",
+            "coaching_tips", "evaluated_response", "evaluation_target")}
+        saved[-1]["escalation_result"] = {key: result.get(key) for key in (
+            "escalation_risk", "escalation_score", "escalation_reason",
+            "intervention", "escalation_alert", "escalation_threshold")}
+    updated = update_session(session_id, SessionUpdate(
+        last_answer=reply, conversation_history=history_with_reply,
+        analysis_result={key: result.get(key) for key in (
+            "intent", "sentiment", "emotion", "frustration_level",
+            "satisfaction_trend", "suggested_response", "tone_feedback",
+             "tone_score", "clarity_score", "professionalism_score",
+                "empathy_score", "helpfulness_score", "coaching_guidance", "strengths", "areas_to_improve", "customer_handling_plan", "recommended_actions",
+                "improved_response", "communication_score",
+            "coaching_tips", "escalation_risk", "escalation_score",
+            "escalation_reason", "intervention", "escalation_alert")},
+        milestone3_results=saved))
     return {
-        "session_id": session_id,
-        "mode": "Manual",
-        "trainee_message": request.reply.strip(),
-        "conversation_history": (updated or {}).get("conversation_history", history),
-        "session": updated,
+        "session_id": session_id, "mode": "Manual", "trainee_message": reply,
+        "conversation_history": (updated or {}).get("conversation_history", history_with_reply),
+        "tone_feedback": result.get("tone_feedback", ""),
+        "tone_score": result.get("tone_score", 0), "clarity_score": result.get("clarity_score", 0),
+        "professionalism_score": result.get("professionalism_score", 0),
+        "empathy_score": result.get("empathy_score", 0), "helpfulness_score": result.get("helpfulness_score", 0),
+        "coaching_guidance": result.get("coaching_guidance", ""),
+        "strengths": result.get("strengths", []),
+        "areas_to_improve": result.get("areas_to_improve", []),
+        "customer_handling_plan": result.get("customer_handling_plan", []),
+        "recommended_actions": result.get("recommended_actions", []), "improved_response": result.get("improved_response", ""),
+        "communication_score": result.get("communication_score", 0),
+        "coaching_tips": result.get("coaching_tips", []),
+        "escalation_risk": result.get("escalation_risk", "Medium"),
+        "escalation_score": result.get("escalation_score", 0),
+        "escalation_reason": result.get("escalation_reason", ""),
+        "intervention": result.get("intervention", ""),
+        "escalation_alert": result.get("escalation_alert", False), "session": updated,
     }
 
 
@@ -493,15 +601,79 @@ def replay_session(session_id: str):
     if not history and not session.get("customer_message"):
         raise HTTPException(status_code=409, detail="This Replay session has no saved conversation yet.")
     return {
-        "session_id": session_id,
-        "mode": "Replay",
-        "session_name": session["session_name"],
-        "scenario": session["scenario"],
+        "session_id": session_id, "mode": "Replay",
+        "session_name": session["session_name"], "scenario": session["scenario"],
         "customer_message": session.get("customer_message", ""),
         "conversation_history": history,
         "last_answer": session.get("last_answer", ""),
         "retrieved_chunks": session.get("retrieved_chunks", []),
+        **(session.get("analysis_result") or {}),
+        "analysis_result": session.get("analysis_result") or {},
+        "milestone3_results": session.get("milestone3_results") or [],
     }
+
+
+@app.post("/sessions/{session_id}/replay/analyze")
+def analyze_replay_session(session_id: str):
+    """Run all Milestone 3 agents for each customer turn in a saved transcript."""
+    session = get_session(session_id)
+    if session is None:
+        raise HTTPException(status_code=404, detail="Saved session not found.")
+    if session["mode"] != "Replay":
+        raise HTTPException(status_code=400, detail="Replay analysis is only available for Replay-mode sessions.")
+    history = list(session.get("conversation_history") or [])
+    if not history and session.get("customer_message"):
+        history = [{"role": "customer", "content": session["customer_message"]}]
+    if not history:
+        raise HTTPException(status_code=409, detail="This Replay session has no conversation to analyse.")
+
+    results = []
+    for index, item in enumerate(history):
+        if not isinstance(item, dict) or str(item.get("role", "")).lower() not in {"customer", "user"}:
+            continue
+        message = str(item.get("content", "")).strip()
+        if not message:
+            continue
+        trainee_reply = ""
+        for following in history[index + 1:]:
+            if not isinstance(following, dict):
+                continue
+            role = str(following.get("role", "")).lower()
+            if role in {"customer", "user"}:
+                break
+            if role in {"trainee", "agent", "representative", "assistant", "support"}:
+                trainee_reply = str(following.get("content", "")).strip()
+                if trainee_reply:
+                    break
+        result = run_milestone3(message, history[:index + 1], trainee_reply)
+        results.append({
+            "customer_message": message, "trainee_response": trainee_reply,
+            "analyzed_at": result.get("analyzed_at"),
+            "analysis_result": {key: result.get(key) for key in (
+                "intent", "sentiment", "emotion", "frustration_level", "satisfaction_trend")},
+            "coaching_result": {key: result.get(key) for key in (
+                "suggested_response", "suggested_response_sources", "tone_feedback",
+                 "tone_score", "clarity_score", "professionalism_score",
+                "empathy_score", "helpfulness_score", "coaching_guidance", "strengths", "areas_to_improve", "customer_handling_plan", "recommended_actions",
+                "improved_response", "communication_score", "coaching_tips",
+                "evaluated_response", "evaluation_target")},
+            "escalation_result": {key: result.get(key) for key in (
+                "escalation_risk", "escalation_score", "escalation_reason",
+                "intervention", "escalation_alert", "escalation_threshold")},
+            "retrieved_knowledge": result.get("retrieved_knowledge", []),
+            "agent_errors": result.get("agent_errors", []),
+        })
+    if not results:
+        raise HTTPException(status_code=422, detail="No customer messages were found. Use role 'customer' or 'user' in the transcript.")
+    latest = results[-1]
+    snapshot = {**latest["analysis_result"], **latest["coaching_result"], **latest["escalation_result"]}
+    updated = update_session(session_id, SessionUpdate(
+        milestone3_results=results,
+        analysis_result=snapshot,
+        retrieved_chunks=latest.get("retrieved_knowledge", []),
+    ))
+    return {"session_id": session_id, "mode": "Replay", "turn_count": len(results),
+            "milestone3_results": results, "session": updated}
 
 
 # -------------------- Multi-turn customer conversation --------------------
@@ -515,7 +687,6 @@ def start_conversation(request: StartConversationRequest):
         raise HTTPException(status_code=400, detail="Conversation can only start in Simulator mode.")
     if session.get("conversation_history"):
         raise HTTPException(status_code=409, detail="This session already has conversation history.")
-
     try:
         customer_message = generate_customer_message(
             scenario=session["scenario"],
@@ -523,11 +694,23 @@ def start_conversation(request: StartConversationRequest):
             conversation_history=[],
         )
         history = [{"role": "customer", "content": customer_message}]
-        update_session(
-            session["id"],
-            SessionUpdate(customer_message=customer_message, conversation_history=history),
-        )
-        return {"session_id": session["id"], "customer_message": customer_message, "conversation_history": history}
+        result = run_milestone3(customer_message, history)
+        updated = _persist_milestone3(session["id"], session, result, history, customer_message)
+        return {
+            "session_id": session["id"], "customer_message": customer_message,
+            "conversation_history": (updated or {}).get("conversation_history", history),
+            "analysis_result": {key: result.get(key) for key in (
+                "intent", "sentiment", "emotion", "frustration_level", "satisfaction_trend")},
+            "coaching_result": {key: result.get(key) for key in (
+                "suggested_response", "tone_feedback", "tone_score", "clarity_score", "professionalism_score",
+                "empathy_score", "helpfulness_score", "coaching_guidance", "strengths", "areas_to_improve", "customer_handling_plan", "recommended_actions",
+                "improved_response",
+                "communication_score", "coaching_tips")},
+            "escalation_result": {key: result.get(key) for key in (
+                "escalation_risk", "escalation_score", "escalation_reason",
+                "intervention", "escalation_alert")},
+            "agent_errors": result.get("agent_errors", []),
+        }
     except RuntimeError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
     except Exception as exc:
@@ -541,12 +724,16 @@ def reply_to_customer(request: CustomerReplyRequest):
         raise HTTPException(status_code=404, detail="Saved session not found.")
     if session["mode"] != "Simulator":
         raise HTTPException(status_code=400, detail="Conversation replies are only available in Simulator mode.")
-
     history = list(session.get("conversation_history") or [])
     if not history:
         raise HTTPException(status_code=409, detail="Start the conversation before sending a reply.")
-
     try:
+        current_customer = next(
+            (str(item.get("content", "")) for item in reversed(history)
+             if isinstance(item, dict) and str(item.get("role", "")).lower() == "customer"),
+            "",
+        )
+        evaluation = run_milestone3(current_customer, history, trainee_response=request.trainee_message)
         updated_history = history + [{"role": "trainee", "content": request.trainee_message}]
         customer_message = generate_customer_message(
             scenario=session["scenario"],
@@ -554,17 +741,57 @@ def reply_to_customer(request: CustomerReplyRequest):
             conversation_history=updated_history,
         )
         updated_history.append({"role": "customer", "content": customer_message})
-        updated_session = update_session(
-            session["id"],
-            SessionUpdate(customer_message=customer_message, conversation_history=updated_history),
-        )
+        next_result = run_milestone3(customer_message, updated_history)
+        saved = list(session.get("milestone3_results") or [])
+        if saved and saved[-1].get("customer_message") == current_customer:
+            saved[-1]["trainee_response"] = request.trainee_message
+            saved[-1]["coaching_result"] = {key: evaluation.get(key) for key in (
+                "suggested_response", "suggested_response_sources", "tone_feedback",
+                 "tone_score", "clarity_score", "professionalism_score",
+                "empathy_score", "helpfulness_score", "coaching_guidance", "strengths", "areas_to_improve", "customer_handling_plan", "recommended_actions",
+                "improved_response", "communication_score",
+                "coaching_tips", "evaluated_response", "evaluation_target")}
+            saved[-1]["escalation_result"] = {key: evaluation.get(key) for key in (
+                "escalation_risk", "escalation_score", "escalation_reason",
+                "intervention", "escalation_alert", "escalation_threshold")}
+        new_turn = {
+            "customer_message": customer_message, "trainee_response": "",
+            "analyzed_at": next_result.get("analyzed_at"),
+            "analysis_result": {key: next_result.get(key) for key in (
+                "intent", "sentiment", "emotion", "frustration_level", "satisfaction_trend")},
+            "coaching_result": {key: next_result.get(key) for key in (
+                "suggested_response", "suggested_response_sources", "tone_feedback",
+                 "tone_score", "clarity_score", "professionalism_score",
+                "empathy_score", "helpfulness_score", "coaching_guidance", "strengths", "areas_to_improve", "customer_handling_plan", "recommended_actions",
+                "improved_response", "communication_score", "coaching_tips",
+                "evaluated_response", "evaluation_target")},
+            "escalation_result": {key: next_result.get(key) for key in (
+                "escalation_risk", "escalation_score", "escalation_reason",
+                "intervention", "escalation_alert", "escalation_threshold")},
+            "retrieved_knowledge": next_result.get("retrieved_knowledge", []),
+            "agent_errors": next_result.get("agent_errors", []),
+        }
+        saved.append(new_turn)
+        snapshot = {**new_turn["analysis_result"], **new_turn["coaching_result"], **new_turn["escalation_result"]}
+        updated_session = update_session(session["id"], SessionUpdate(
+            customer_message=customer_message, conversation_history=updated_history,
+            retrieved_chunks=next_result.get("retrieved_knowledge", []),
+            last_answer=next_result.get("suggested_response", ""),
+            analysis_result=snapshot, milestone3_results=saved))
         return {
-            "session_id": session["id"],
-            "trainee_message": request.trainee_message,
+            "session_id": session["id"], "trainee_message": request.trainee_message,
             "customer_message": customer_message,
             "conversation_history": (updated_session or {}).get("conversation_history", updated_history),
+            "previous_turn_coaching": {key: evaluation.get(key) for key in (
+                "tone_feedback",  "tone_score", "clarity_score", "professionalism_score",
+                "empathy_score", "helpfulness_score", "coaching_guidance", "strengths", "areas_to_improve", "customer_handling_plan", "recommended_actions",
+                "improved_response", "communication_score", "coaching_tips")},
+            "analysis_result": new_turn["analysis_result"],
+            "coaching_result": new_turn["coaching_result"],
+            "escalation_result": new_turn["escalation_result"],
+            "agent_errors": next_result.get("agent_errors", []),
         }
     except RuntimeError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
     except Exception as exc:
-        raise HTTPException(status_code=502, detail="Could not generate customer reply. Check backend logs.") from exc
+        raise HTTPException(status_code=502, detail="Could not process simulator reply. Check backend logs.") from exc
