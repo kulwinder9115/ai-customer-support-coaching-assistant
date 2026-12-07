@@ -6,6 +6,16 @@ raise an alert even when the sentiment model underestimates frustration.
 """
 
 import re
+import json
+import os
+import urllib.request
+import urllib.error
+
+try:
+    from dotenv import load_dotenv
+    load_dotenv()
+except ImportError:
+    pass
 
 HIGH_RISK_THRESHOLD = 65
 MEDIUM_RISK_THRESHOLD = 30
@@ -33,6 +43,85 @@ def _history_customer_turns(history):
     return turns
 
 
+
+def _fallback_explanation(message: str, indicators: list[str], score: int, risk: str, reason_parts: list[str]) -> str:
+    """Readable explanation used when the optional LLM service is unavailable."""
+    if message:
+        customer_context = f"Customer message: \"{message[:280]}{'...' if len(message) > 280 else ''}\"."
+    else:
+        customer_context = "No customer message was available to the monitor."
+
+    if indicators:
+        signal_text = ", ".join(indicators).lower()
+        assessment = (
+            f"The available signals indicate {signal_text}. "
+            if risk != "Low" else
+            f"The available signals are limited to {signal_text}. "
+        )
+    else:
+        assessment = "No clear escalation indicators were detected. "
+
+    if risk == "High":
+        action = "Immediate supervisor intervention is recommended."
+    elif risk == "Medium":
+        action = "Give the customer a priority, time-bound update and monitor for further escalation."
+    else:
+        action = "Continue standard support, acknowledge the concern, and monitor for new escalation signals."
+
+    return (
+        f"{customer_context} {assessment}"
+        f"Risk assessment: {score}/100 ({risk} risk). {action}"
+    )
+
+
+def _generate_contextual_explanation(
+    message: str, indicators: list[str], reason_parts: list[str], score: int, risk: str, intervention: str
+) -> tuple[str, str]:
+    """Use Groq only to explain already-computed signals; never let it set the score."""
+    fallback = _fallback_explanation(message, indicators, score, risk, reason_parts)
+    api_key = os.getenv("GROQ_API_KEY")
+    if not api_key:
+        return fallback, "rule_based_fallback"
+
+    model = os.getenv("GROQ_MODEL", "openai/gpt-oss-20b")
+    prompt = {
+        "customer_message": message[:1500],
+        "detected_indicators_and_points": reason_parts,
+        "final_score": score,
+        "final_risk_level": risk,
+        "recommended_action": intervention,
+    }
+    payload = {
+        "model": model,
+        "temperature": 0.2,
+        "max_tokens": 180,
+        "messages": [
+            {"role": "system", "content": (
+                "You explain customer-support escalation assessments. Use only the supplied customer message and detected signals. "
+                "Write 2-4 concise, natural sentences explaining what the customer said or how the detected signals relate to risk. "
+                "If quoting the customer, use only exact words from the supplied message. Do not invent facts, policies, promises, or signals. "
+                "The numeric score and risk level are final and must not be recalculated, changed, or challenged. "
+                "Mention why the current level is appropriate and give the recommended next action."
+            )},
+            {"role": "user", "content": json.dumps(prompt, ensure_ascii=False)},
+        ],
+    }
+    request = urllib.request.Request(
+        "https://api.groq.com/openai/v1/chat/completions",
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=8) as response:
+            result = json.loads(response.read().decode("utf-8"))
+        explanation = result["choices"][0]["message"]["content"].strip()
+        if explanation:
+            return explanation, "groq_llm"
+    except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError, KeyError, IndexError, TypeError, ValueError):
+        pass
+    return fallback, "rule_based_fallback"
+
 def monitor_escalation(state: dict) -> dict:
     """Return score, risk, alert and actionable routing details."""
     state = state or {}
@@ -50,30 +139,33 @@ def monitor_escalation(state: dict) -> dict:
     prior_turns = turns[:-1] if turns and turns[-1].lower() == lower else turns
 
     score = 0
-    reasons = []
+    reason_parts = []
     indicators = []
 
-    # Continuous customer-state signals.
+    # Continuous customer-state signals. Each explanation includes its score impact.
     if frustration:
         points = round(frustration * 3.5)
         score += points
         if frustration >= 7:
-            reasons.append(f"High customer frustration ({frustration}/10)")
+            reason_parts.append(f"Frustration is high at {frustration}/10 (+{points} risk points)")
             indicators.append("High frustration")
         elif frustration >= 4:
-            reasons.append(f"Moderate customer frustration ({frustration}/10)")
+            reason_parts.append(f"Frustration is moderate at {frustration}/10 (+{points} risk points)")
             indicators.append("Moderate frustration")
+        else:
+            reason_parts.append(f"Frustration is low at {frustration}/10 (+{points} risk points)")
+            indicators.append("Low-level frustration")
     if sentiment in {"negative", "very negative", "negative sentiment"}:
         score += 10
-        reasons.append("Negative customer sentiment")
+        reason_parts.append("The sentiment classifier marked the customer's message as negative (+10 risk points)")
         indicators.append("Negative sentiment")
     if any(word in emotion for word in ("angry", "furious", "irate", "enraged", "frustrated")):
         score += 5
-        reasons.append(f"Customer emotion indicates distress ({emotion})")
+        reason_parts.append(f"The detected emotion is '{emotion}', which signals frustration or distress (+5 risk points)")
         indicators.append("Anger / frustration detected")
     if trend in {"declining", "decreasing", "worsening"}:
         score += 10
-        reasons.append("Customer satisfaction is declining")
+        reason_parts.append("The satisfaction trend is declining (+10 risk points)")
         indicators.append("Declining satisfaction")
 
     # Repetition is scored from the current message itself; it does not require history.
@@ -86,7 +178,7 @@ def monitor_escalation(state: dict) -> dict:
     repeated = any(re.search(p, lower) for p in repeat_patterns)
     if repeated:
         score += 22
-        reasons.append("Customer says the problem has happened repeatedly")
+        reason_parts.append("The message indicates this problem has happened before (+22 risk points)")
         indicators.append("Repeated complaint / repeat failure")
     elif len(prior_turns) >= 1:
         current = _tokens(message)
@@ -96,7 +188,7 @@ def monitor_escalation(state: dict) -> dict:
                 overlap = current & prev
                 if len(overlap) >= 2 and len(overlap) / max(1, min(len(current), len(prev))) >= 0.45:
                     score += 15
-                    reasons.append("The same issue has been raised earlier in this conversation")
+                    reason_parts.append("The current message overlaps with an earlier customer turn, suggesting the issue is recurring (+15 risk points)")
                     indicators.append("Repeat contact in conversation history")
                     break
 
@@ -108,7 +200,8 @@ def monitor_escalation(state: dict) -> dict:
     damage = any(term in lower for term in damage_patterns)
     if damage:
         score += 15
-        reasons.append("Customer reports a damaged, defective, incorrect or incomplete order")
+        matched_damage = [term for term in damage_patterns if term in lower]
+        reason_parts.append(f"The customer reports a product or delivery failure ({', '.join(matched_damage)}) (+15 risk points)")
         indicators.append("Product / delivery failure")
 
     # Explicit escalation requests must trigger supervisor routing, not merely add points.
@@ -130,11 +223,13 @@ def monitor_escalation(state: dict) -> dict:
     formal_threat = any(term in lower for term in formal_threats)
     if senior_request:
         score += 35
-        reasons.append("Customer explicitly requests a senior representative or supervisor")
+        matched_request = next((term for term in senior_patterns if term in lower), "senior representative")
+        reason_parts.append(f"The customer explicitly asks for escalation ('{matched_request}'), requiring supervisor review (+35 risk points)")
         indicators.append("Explicit supervisor / senior handover request")
     if formal_threat:
         score += 25
-        reasons.append("Customer mentions formal action, cancellation or external escalation")
+        matched_threat = next((term for term in formal_threats if term in lower), "formal action")
+        reason_parts.append(f"The customer mentions a formal or external escalation ('{matched_threat}') (+25 risk points)")
         indicators.append("Formal / external escalation threat")
 
     public_patterns = (
@@ -146,7 +241,8 @@ def monitor_escalation(state: dict) -> dict:
     public_threat = any(term in lower for term in public_patterns)
     if public_threat:
         score += 30
-        reasons.append("Customer threatens public exposure or complaint")
+        matched_public = next((term for term in public_patterns if term in lower), "public complaint")
+        reason_parts.append(f"The customer threatens public exposure ('{matched_public}') (+30 risk points)")
         indicators.append("Public complaint threat")
 
     unresolved_patterns = (
@@ -155,7 +251,8 @@ def monitor_escalation(state: dict) -> dict:
     )
     if any(term in lower for term in unresolved_patterns):
         score += 10
-        reasons.append("Customer reports no update or unresolved issue")
+        matched_unresolved = next((term for term in unresolved_patterns if term in lower), "an unresolved issue")
+        reason_parts.append(f"The customer says the issue is still unresolved ('{matched_unresolved}') (+10 risk points)")
         indicators.append("Unresolved / no-update complaint")
 
     # Serious repeated service failures and explicit handover requests are hard triggers.
@@ -193,16 +290,31 @@ def monitor_escalation(state: dict) -> dict:
         intervention = "Continue standard support, answer clearly and confirm the next step."
         alert_message = "Low risk: continue standard handling and monitor."
 
-    if not reasons:
-        reasons.append("No clear escalation signals detected in the current message or conversation history")
+    if not reason_parts:
+        reason_parts.append("No clear escalation signals were detected in the current message or conversation history (0 risk points)")
+
+    # Explain the final decision, not just the individual detected signals.
+    reason_parts.append(f"Combined escalation score: {score}/100, classified as {risk} risk.")
+    if risk == "Medium":
+        reason_parts.append("Priority follow-up is recommended; the current signals do not independently require an immediate supervisor handover.")
+    elif risk == "Low":
+        reason_parts.append("Continue standard support and monitor for new escalation signals.")
+    elif risk == "High":
+        reason_parts.append("Immediate supervisor intervention is required.")
+
+    # The score is calculated entirely by deterministic rules above. The LLM, when
+    # configured, only turns those facts into a clearer customer-specific explanation.
+    explanation, explanation_source = _generate_contextual_explanation(
+        message, indicators, reason_parts, score, risk, intervention
+    )
 
     return {
         "escalation_risk": risk,
         "risk_level": risk,
         "escalation_score": score,
         "risk_score": score,
-        "escalation_reason": "; ".join(reasons),
-        "risk_reason": "; ".join(reasons),
+        "escalation_reason": explanation,
+        "risk_reason": explanation,
         "risk_indicators": indicators,
         "intervention": intervention,
         "recommended_intervention": intervention,

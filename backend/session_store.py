@@ -42,6 +42,7 @@ class SessionUpdate(BaseModel):
     conversation_history: list[dict[str, str]] | None = None
     retrieved_chunks: list[dict] | None = None
     milestone3_results: list[dict] | None = None
+    post_interaction_report: dict | None = None
     last_answer: str | None = Field(default=None, max_length=12000)
     analysis_result: dict = Field(default_factory=dict)
 
@@ -93,6 +94,7 @@ def initialize_database():
 
         migrations["analysis_result"] = "ALTER TABLE sessions ADD COLUMN analysis_result TEXT NOT NULL DEFAULT '{}'"
         migrations["milestone3_results"] = "ALTER TABLE sessions ADD COLUMN milestone3_results TEXT NOT NULL DEFAULT '[]'"
+        migrations["post_interaction_report"] = "ALTER TABLE sessions ADD COLUMN post_interaction_report TEXT NOT NULL DEFAULT '{}'"
 
         for column, statement in migrations.items():
             if column not in existing_columns:
@@ -105,12 +107,12 @@ def serialize(row):
 
     item = dict(row)
 
-    for field in ("retrieved_chunks", "conversation_history", "analysis_result", "milestone3_results"):
+    for field in ("retrieved_chunks", "conversation_history", "analysis_result", "milestone3_results", "post_interaction_report"):
         if field in item:
             try:
                 item[field] = json.loads(item[field] or "[]")
             except (json.JSONDecodeError, TypeError):
-                item[field] = {} if field == "analysis_result" else []
+                item[field] = {} if field in ("analysis_result", "post_interaction_report") else []
 
     return item
 
@@ -178,7 +180,7 @@ def update_session(session_id: str, data: SessionUpdate):
     if not changes:
         return get_session(session_id)
 
-    json_fields = {"retrieved_chunks", "conversation_history", "analysis_result", "milestone3_results"}
+    json_fields = {"retrieved_chunks", "conversation_history", "analysis_result", "milestone3_results", "post_interaction_report"}
 
     for field in json_fields.intersection(changes):
         if changes[field] is not None:
@@ -199,6 +201,7 @@ def update_session(session_id: str, data: SessionUpdate):
         "conversation_history",
         "analysis_result",
         "milestone3_results",
+        "post_interaction_report",
     }
 
     if not set(changes).issubset(allowed_columns):

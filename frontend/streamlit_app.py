@@ -2,6 +2,8 @@ import html
 import os
 from datetime import datetime
 import requests
+import json
+from io import BytesIO
 import streamlit as st
 
 st.set_page_config(
@@ -38,6 +40,8 @@ def init_state():
         "persona": "Frustrated customer",
         "notice": "",
         "replay_id": None,
+        "milestone4_report": {},
+        "milestone4_analytics": {},
     }
 
     for key, value in defaults.items():
@@ -127,6 +131,7 @@ def open_saved_session(session_id):
         loaded.get("retrieved_chunks", []) or []
     )
     st.session_state.analysis_result = loaded.get("analysis_result", {}) or {}
+    st.session_state.agent_results = flatten_agent_results(loaded)
 
     st.session_state.mode = "Replay"
     st.session_state.active_page = "Live Coach"
@@ -240,14 +245,47 @@ def run_first_simulation():
                 "customer_message": message,
                 "conversation_history": history,
                 "retrieved_chunks": result.get("retrieved_knowledge", []),
-                "analysis_result": {key: result.get(key) for key in ("intent", "sentiment", "emotion", "frustration_level", "satisfaction_trend")},
+                "analysis_result": {key: result.get(key) for key in (
+                    "intent", "sentiment", "emotion", "frustration_level",
+                    "satisfaction_trend", "escalation_risk", "escalation_score",
+                    "escalation_reason", "risk_reason", "risk_indicators",
+                    "intervention", "recommended_intervention", "escalation_team",
+                    "escalate_to", "urgency", "preventive_action",
+                    "escalation_alert", "alert_message", "escalation_threshold",
+                )},
+                "milestone3_results": [{
+                    "customer_message": message,
+                    "trainee_response": "",
+                    "analysis_result": {key: result.get(key) for key in (
+                        "intent", "sentiment", "emotion", "frustration_level",
+                        "satisfaction_trend",
+                    )},
+                    "coaching_result": {key: result.get(key) for key in (
+                        "suggested_response", "suggested_response_sources",
+                        "tone_feedback", "tone_score", "clarity_score",
+                        "professionalism_score", "empathy_score",
+                        "helpfulness_score", "coaching_guidance", "strengths",
+                        "areas_to_improve", "customer_handling_plan",
+                        "recommended_actions", "improved_response",
+                        "communication_score", "coaching_tips",
+                    )},
+                    "escalation_result": {key: result.get(key) for key in (
+                        "escalation_risk", "escalation_score", "escalation_reason",
+                        "risk_reason", "risk_indicators", "intervention",
+                        "recommended_intervention", "escalation_team", "escalate_to",
+                        "urgency", "preventive_action", "escalation_alert",
+                        "alert_message", "escalation_threshold",
+                    )},
+                    "retrieved_knowledge": result.get("retrieved_knowledge", []),
+                    "agent_errors": result.get("agent_errors", []),
+                }],
             },
             timeout=20
         )
 
         st.session_state.conversation_messages = history
         st.session_state.analysis_result = result
-        st.session_state.agent_results = result
+        st.session_state.agent_results = flatten_agent_results(result)
         st.session_state.suggested_reply = extract_suggested_reply(result)
         st.session_state.knowledge_results = (
             result.get("retrieved_knowledge", []) or []
@@ -397,8 +435,34 @@ def submit_manual_reply(reply):
     st.session_state.notice = "Representative response evaluated."
 
 
+def flatten_agent_results(payload):
+    """Normalize live API, saved-session and replay result shapes for the UI."""
+    if not isinstance(payload, dict):
+        return {}
+
+    flattened = dict(payload)
+    for nested_key in ("analysis_result", "coaching_result", "escalation_result",
+                       "coaching", "escalation"):
+        nested = payload.get(nested_key)
+        if isinstance(nested, dict):
+            flattened.update(nested)
+
+    turns = payload.get("milestone3_results")
+    if isinstance(turns, list) and turns:
+        latest = turns[-1] if isinstance(turns[-1], dict) else {}
+        for nested_key in ("analysis_result", "coaching_result", "escalation_result"):
+            nested = latest.get(nested_key)
+            if isinstance(nested, dict):
+                flattened.update(nested)
+        flattened.update({k: v for k, v in latest.items()
+                          if k not in {"analysis_result", "coaching_result", "escalation_result"}})
+
+    # A persisted analysis snapshot may contain the escalation values directly.
+    return flattened
+
+
 def risk_details(data):
-    data = data if isinstance(data, dict) else {}
+    data = flatten_agent_results(data)
     risk = str(data.get("escalation_risk", "Not analysed"))
     score = data.get("escalation_score")
     alert = bool(data.get("escalation_alert")) or risk.lower() == "high"
@@ -1689,7 +1753,11 @@ messages = st.session_state.conversation_messages or []
 sid = st.session_state.active_session_id
 suggestion = str(st.session_state.get("suggested_reply", "")).strip()
 
-risk_source = {**analysis, **agent_data}
+risk_source = flatten_agent_results({
+    **analysis,
+    **agent_data,
+    "active_session": st.session_state.get("active_session") or {},
+})
 risk, risk_score, high_alert = risk_details(risk_source)
 if high_alert:
     st.error(f"🚨 HIGH ESCALATION RISK{f' — {risk_score}/100' if risk_score is not None else ''}. {safe(risk_source.get('escalation_reason'), 'Immediate review recommended.')}  Recommended action: {safe(risk_source.get('intervention'), 'Escalate to a supervisor for review.')}")
@@ -1774,6 +1842,128 @@ with right:
             st.markdown("**0–30 · Low:** routine handling with clear updates.  **31–69 · Medium:** proactive follow-up and close monitoring.  **70–100 · High:** prioritise intervention and supervisor review. The agent's returned risk level and score remain the source of truth when available.")
         with st.expander("Raw escalation agent output", expanded=False):
             st.json(risk_source)
+
+
+# ---------------------------- Milestone 4: Post-Interaction Report ----------------------------
+st.markdown("## 📊 Post-Interaction Analysis")
+st.caption("Generate a structured report from the saved conversation and the outputs already produced by the coaching agents.")
+report_session = st.session_state.get("active_session") or {}
+report_sid = st.session_state.get("active_session_id")
+if report_sid:
+    report_col, analytics_col = st.columns([1, 1])
+    with report_col:
+        if st.button("Generate / Refresh Analysis Report", type="primary", use_container_width=True):
+            try:
+                with st.spinner("Analysing conversation and preparing report..."):
+                    payload = api(f"/sessions/{report_sid}/report", "POST", timeout=45)
+                st.session_state["milestone4_report"] = payload.get("report", {})
+                st.session_state["active_session"] = payload.get("session", report_session)
+                st.success("Post-interaction report generated.")
+            except RuntimeError as exc:
+                st.error(str(exc))
+    with analytics_col:
+        if st.button("Refresh Multi-Session Analytics", use_container_width=True):
+            try:
+                st.session_state["milestone4_analytics"] = api("/analytics/performance")
+            except RuntimeError as exc:
+                st.error(str(exc))
+
+    report = st.session_state.get("milestone4_report") or report_session.get("post_interaction_report") or {}
+    if report:
+        overview = report.get("conversation_overview", {})
+        resolution = report.get("resolution_assessment", {})
+        risk_data = report.get("risk_analytics", {})
+        sentiment = report.get("sentiment_journey", {})
+        k1, k2, k3, k4 = st.columns(4)
+        k1.metric("Resolution quality", f"{resolution.get('quality_score_0_to_100', 0)}/100")
+        k2.metric("Avg. frustration", f"{risk_data.get('average_frustration_0_to_10', 0)}/10")
+        k3.metric("Peak frustration", f"{risk_data.get('peak_frustration_0_to_10', 0)}/10")
+        k4.metric("High-risk turns", risk_data.get("high_risk_turns", 0))
+        st.markdown("**Conversation summary**")
+        st.write(overview.get("summary", "No summary available."))
+        st.info(f"Resolution: {resolution.get('status', 'Not assessed')}  ·  Sentiment journey: {sentiment.get('journey', 'Unknown')}")
+        trend = sentiment.get("frustration_trend", [])
+        if trend:
+            st.markdown("### Customer frustration trend")
+            try:
+                import pandas as pd
+                chart_df = pd.DataFrame({"Customer turn": list(range(1, len(trend)+1)), "Frustration (0–10)": trend}).set_index("Customer turn")
+                st.line_chart(chart_df, height=230)
+            except Exception:
+                st.write("Frustration by turn:", trend)
+        turn_rows = sentiment.get("turns", [])
+        if turn_rows:
+            with st.expander("Turn-by-turn intent, sentiment and escalation analysis"):
+                st.dataframe(turn_rows, use_container_width=True, hide_index=True)
+        st.markdown("### Personalised coaching recommendations")
+        for item in report.get("coaching_recommendations", []):
+            st.markdown(f"- {item}")
+        errors = (report.get("agent_health") or {}).get("agent_errors", [])
+        if errors:
+            with st.expander(f"Agent fallback / error log ({len(errors)})"):
+                st.json(errors)
+        # Downloads: canonical JSON, readable text, and a formatted PDF report.
+        safe_name = (report.get("session", {}).get("name") or "support_session").replace(" ", "_")
+        json_bytes = json.dumps(report, indent=2, ensure_ascii=False).encode("utf-8")
+        text_lines = ["AI CUSTOMER SUPPORT COACHING ASSISTANT", "POST-INTERACTION ANALYSIS REPORT", "="*48,
+                      f"Session: {report.get('session', {}).get('name')}", f"Mode: {report.get('session', {}).get('mode')}",
+                      f"Summary: {overview.get('summary')}", f"Resolution status: {resolution.get('status')}",
+                      f"Resolution quality: {resolution.get('quality_score_0_to_100')}/100",
+                      f"Sentiment journey: {sentiment.get('journey')}",
+                      f"Average frustration: {risk_data.get('average_frustration_0_to_10')}/10",
+                      f"Peak frustration: {risk_data.get('peak_frustration_0_to_10')}/10",
+                      "", "FRUSTRATION TREND", str(trend), "", "COACHING RECOMMENDATIONS"]
+        text_lines += [f"- {x}" for x in report.get("coaching_recommendations", [])]
+        text_bytes = "\n".join(text_lines).encode("utf-8")
+        pdf_bytes = None
+        try:
+            from reportlab.lib import colors
+            from reportlab.lib.pagesizes import A4
+            from reportlab.lib.styles import getSampleStyleSheet
+            from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle
+            from xml.sax.saxutils import escape
+            buffer = BytesIO()
+            doc = SimpleDocTemplate(buffer, pagesize=A4, rightMargin=38, leftMargin=38, topMargin=38, bottomMargin=38)
+            styles = getSampleStyleSheet()
+            story = [Paragraph("Post-Interaction Analysis Report", styles["Title"]), Spacer(1, 12)]
+            rows = [["Metric", "Result"], ["Session", escape(str(report.get("session", {}).get("name") or "-"))],
+                    ["Mode", escape(str(report.get("session", {}).get("mode") or "-"))],
+                    ["Resolution quality", f"{resolution.get('quality_score_0_to_100', 0)}/100"],
+                    ["Resolution status", escape(str(resolution.get("status", "Unknown")))],
+                    ["Average frustration", f"{risk_data.get('average_frustration_0_to_10', 0)}/10"],
+                    ["Peak frustration", f"{risk_data.get('peak_frustration_0_to_10', 0)}/10"],
+                    ["Sentiment journey", escape(str(sentiment.get("journey", "Unknown")))]]
+            table = Table(rows, colWidths=[150, 350]); table.setStyle(TableStyle([("BACKGROUND",(0,0),(-1,0),colors.HexColor("#6D4C7D")),("TEXTCOLOR",(0,0),(-1,0),colors.white),("GRID",(0,0),(-1,-1),.4,colors.grey),("PADDING",(0,0),(-1,-1),7)]))
+            story += [table, Spacer(1, 14), Paragraph("Conversation Summary", styles["Heading2"]), Paragraph(escape(str(overview.get("summary", ""))), styles["BodyText"]), Spacer(1, 10), Paragraph("Frustration Trend (0–10)", styles["Heading2"])]
+            story.append(Paragraph("Turn values: " + escape(", ".join(str(x) for x in trend) if trend else "No turn-level data"), styles["BodyText"]))
+            story += [Spacer(1, 10), Paragraph("Coaching Recommendations", styles["Heading2"])]
+            story += [Paragraph("• " + escape(str(x)), styles["BodyText"]) for x in report.get("coaching_recommendations", [])]
+            story += [Spacer(1, 8), Paragraph("Scoring note: " + escape(str(resolution.get("method", ""))), styles["Italic"])]
+            doc.build(story); pdf_bytes = buffer.getvalue()
+        except Exception:
+            pdf_bytes = None
+        d1, d2, d3 = st.columns(3)
+        d1.download_button("⬇ Download JSON", json_bytes, f"{safe_name}_analysis.json", "application/json", use_container_width=True)
+        d2.download_button("⬇ Download TXT", text_bytes, f"{safe_name}_analysis.txt", "text/plain", use_container_width=True)
+        if pdf_bytes:
+            d3.download_button("⬇ Download PDF", pdf_bytes, f"{safe_name}_analysis.pdf", "application/pdf", use_container_width=True)
+        else:
+            d3.caption("PDF export needs reportlab installed; JSON and TXT are available.")
+    else:
+        st.info("Generate the report after at least one customer message has been processed. The report uses saved turn-by-turn agent outputs.")
+
+    analytics = st.session_state.get("milestone4_analytics") or {}
+    if analytics:
+        st.markdown("### Multi-session performance analytics")
+        a1, a2, a3, a4 = st.columns(4)
+        a1.metric("Analysed sessions", analytics.get("session_count", 0))
+        a2.metric("Likely resolution rate", f"{analytics.get('resolution_rate_percent', 0)}%")
+        a3.metric("Avg. resolution score", f"{analytics.get('average_resolution_score', 0)}/100")
+        a4.metric("High-risk sessions", analytics.get("high_risk_sessions", 0))
+        if analytics.get("sessions"):
+            st.dataframe(analytics["sessions"], use_container_width=True, hide_index=True)
+else:
+    st.info("Start or open a saved session to generate its post-interaction report.")
 
 
 # ---------------------------- Full-width session summary ----------------------------

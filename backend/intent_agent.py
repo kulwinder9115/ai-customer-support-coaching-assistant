@@ -192,16 +192,39 @@ def analyze_customer(state: SupportState) -> dict:
     sentiment_value = result.get("sentiment")
 
     if isinstance(sentiment_value, str):
-        sentiment = sentiment_value.strip().capitalize()
+        sentiment_text = sentiment_value.strip().lower()
+        # Accept common model variants such as "Negative (frustrated)".
+        if "negative" in sentiment_text:
+            sentiment = "Negative"
+        elif "positive" in sentiment_text:
+            sentiment = "Positive"
+        elif "neutral" in sentiment_text:
+            sentiment = "Neutral"
+        else:
+            sentiment = "Neutral"
     else:
         sentiment = "Neutral"
 
-    if sentiment not in {
-        "Positive",
-        "Neutral",
-        "Negative",
-    }:
-        sentiment = "Neutral"
+    # Correct an overly-neutral LLM label when the customer's wording contains
+    # clear emotional evidence. A routine request for a refund/update alone is
+    # not treated as anger.
+    message_lower = message.lower()
+    strong_negative = ("furious", "angry", "unacceptable", "ridiculous", "terrible",
+                       "worst", "useless", "fed up", "sick of", "not acceptable",
+                       "not resolved", "not fixed", "will complain", "lawyer",
+                       "never ordering", "waste of time", "no one is helping")
+    moderate_negative = ("disappointed", "upset", "frustrated", "annoyed", "not happy",
+                         "not satisfied", "poor service", "still waiting", "no update",
+                         "late again", "delayed again", "again and again")
+    positive_cues = ("thank you", "thanks", "appreciate", "great", "excellent",
+                     "perfect", "wonderful", "happy", "satisfied", "resolved now",
+                     "fixed now", "working now", "that helps")
+    if any(term in message_lower for term in ("not happy", "not satisfied", "not resolved", "not fixed")):
+        sentiment = "Negative"
+    elif sentiment == "Neutral" and any(term in message_lower for term in strong_negative + moderate_negative):
+        sentiment = "Negative"
+    elif sentiment == "Neutral" and any(term in message_lower for term in positive_cues):
+        sentiment = "Positive"
 
     # --------------------------------------------------------
     # VALIDATE EMOTION
@@ -314,10 +337,18 @@ def analyze_customer(state: SupportState) -> dict:
         else:
             frustration_level = 2
 
-    frustration_level = max(
-        0,
-        min(frustration_level, 10),
-    )
+    # Keep the numeric frustration score consistent with clear sentiment cues.
+    if sentiment == "Negative" and frustration_level <= 2:
+        if any(term in message_lower for term in strong_negative):
+            frustration_level = 8
+        elif any(term in message_lower for term in moderate_negative):
+            frustration_level = 5
+        else:
+            frustration_level = 4
+    elif sentiment == "Positive" and frustration_level > 3:
+        frustration_level = 1
+
+    frustration_level = max(0, min(frustration_level, 10))
 
     # --------------------------------------------------------
     # VALIDATE SATISFACTION TREND

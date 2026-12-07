@@ -8,6 +8,7 @@ from backend.intent_agent import analyze_customer
 from backend.knowledge_agent import recommend_knowledge
 from backend.coaching_agent import coach_interaction
 from backend.escalation_agent import monitor_escalation
+from backend.summary_agent import build_interaction_report, build_performance_analytics
 from contextlib import asynccontextmanager
 from pathlib import Path
 from datetime import datetime, timezone
@@ -165,6 +166,40 @@ class AnalyzeRequest(BaseModel):
 
 # -------------------- Milestone 3 shared pipeline --------------------
 
+def _fallback_sentiment_analysis(message: str) -> dict:
+    """Rule-based fallback used only when the LLM intent agent fails."""
+    text = (message or "").lower()
+    strong_negative = (
+        "furious", "angry", "unacceptable", "ridiculous", "disgusting",
+        "terrible", "worst", "useless", "scam", "fed up", "sick of",
+        "never ordering", "cancel my order", "will complain", "lawyer",
+        "not acceptable", "this is pathetic", "waste of time", "still waiting",
+        "no one is helping", "not resolved", "not fixed", "not received",
+        "you people", "again and again", "third time", "fourth time",
+    )
+    moderate_negative = (
+        "disappointed", "upset", "frustrated", "annoyed", "inconvenient",
+        "late", "delayed", "delay", "no update", "haven't received",
+        "have not received", "not happy", "not satisfied", "poor service",
+        "refund", "wrong item", "missing item", "problem", "issue",
+    )
+    positive = (
+        "thank you", "thanks", "appreciate", "great", "excellent", "perfect",
+        "wonderful", "happy", "satisfied", "resolved", "fixed now",
+        "working now", "that helps", "much better",
+    )
+    # Explicit negation takes priority over positive tokens (e.g. "not happy").
+    if any(term in text for term in ("not happy", "not satisfied", "not resolved", "not fixed")):
+        return {"sentiment": "Negative", "emotion": "Disappointed", "frustration_level": 5}
+    if any(term in text for term in strong_negative):
+        return {"sentiment": "Negative", "emotion": "Frustrated", "frustration_level": 8}
+    if any(term in text for term in moderate_negative):
+        return {"sentiment": "Negative", "emotion": "Concerned", "frustration_level": 4}
+    if any(term in text for term in positive):
+        return {"sentiment": "Positive", "emotion": "Satisfied", "frustration_level": 1}
+    return {"sentiment": "Neutral", "emotion": "Neutral", "frustration_level": 2}
+
+
 def run_milestone3(customer_message: str, conversation_history=None,
                    trainee_response: str = "") -> dict:
     """Run each analysis agent independently so one failure is isolated."""
@@ -186,12 +221,9 @@ def run_milestone3(customer_message: str, conversation_history=None,
         state.update(analyze_customer(state))
     except Exception as exc:
         errors.append({"agent": "Intent & Sentiment Agent", "error": str(exc)})
-        # Keep the rest of the pipeline running with a conservative fallback.
-        lowered = customer_message.lower()
-        if any(term in lowered for term in ("angry", "furious", "unacceptable", "ridiculous")):
-            state.update({"sentiment": "Negative", "emotion": "Frustrated", "frustration_level": 8})
-        elif any(term in lowered for term in ("late", "delay", "refund", "complaint", "not received")):
-            state.update({"sentiment": "Negative", "emotion": "Concerned", "frustration_level": 5})
+        # Keep the rest of the pipeline running with a meaningful, transparent
+        # lexical fallback instead of leaving the initialized Neutral/0 values.
+        state.update(_fallback_sentiment_analysis(customer_message))
 
     try:
         state.update(recommend_knowledge(state))
@@ -475,6 +507,31 @@ def load_saved_session(session_id: str):
     if session is None:
         raise HTTPException(status_code=404, detail="Saved session not found.")
     return session
+
+
+@app.post("/sessions/{session_id}/report")
+def generate_post_interaction_report(session_id: str):
+    """Generate and persist the Milestone 4 post-interaction report."""
+    session = get_session(session_id)
+    if session is None:
+        raise HTTPException(status_code=404, detail="Saved session not found.")
+    report = build_interaction_report(session)
+    updated = update_session(session_id, SessionUpdate(post_interaction_report=report))
+    return {"report": report, "session": updated}
+
+
+@app.get("/sessions/{session_id}/report")
+def get_post_interaction_report(session_id: str):
+    session = get_session(session_id)
+    if session is None:
+        raise HTTPException(status_code=404, detail="Saved session not found.")
+    report = session.get("post_interaction_report") or build_interaction_report(session)
+    return {"report": report}
+
+
+@app.get("/analytics/performance")
+def get_performance_analytics():
+    return build_performance_analytics(list_sessions())
 
 
 @app.patch("/sessions/{session_id}")

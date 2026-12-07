@@ -1,6 +1,7 @@
 from typing import TypedDict
 
-class SupportState(TypedDict):
+
+class SupportState(TypedDict, total=False):
     # Session information
     session_id: str
     mode: str
@@ -9,6 +10,7 @@ class SupportState(TypedDict):
 
     # Customer interaction
     customer_message: str
+    message: str
     conversation_history: list[dict[str, str]]
     session_complete: bool
 
@@ -23,31 +25,31 @@ class SupportState(TypedDict):
     satisfaction_trend: str
 
     # Agent 3: Knowledge Recommendation
-    retrieved_knowledge: list[dict[str, object]]
-
-    # Current trainee response (optional, for evaluation)
-    trainee_response: str
-
+    retrieved_knowledge: list[str]
 
     # Agent 4: Coaching and Response Suggestion
     suggested_response: str
     coaching_tips: list[str]
     tone_feedback: str
-    tone_score: int
-    clarity_score: int
-    communication_score: int
-    suggested_response_sources: list[dict[str, object]]
-    evaluated_response: str
-    evaluation_target: str
-    agent_errors: list[dict[str, str]]
-    analyzed_at: str
 
     # Agent 5: Escalation Risk Monitor
     escalation_risk: str
+    risk_level: str
     escalation_score: int
+    risk_score: int
     escalation_reason: str
+    risk_reason: str
+    risk_indicators: list[str]
     intervention: str
+    recommended_intervention: str
+    escalation_team: str
+    escalate_to: str
+    urgency: str
+    preventive_action: str
     escalation_alert: bool
+    alert: bool
+    alert_message: str
+    supervisor_handover_required: bool
     escalation_threshold: int
 
     # Agent 6: Post-Interaction Summary
