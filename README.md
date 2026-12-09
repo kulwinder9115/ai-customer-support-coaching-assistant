@@ -1,83 +1,149 @@
-# AI Customer Support Coach 🤖
+# AI Customer Support Coaching Assistant 🤖
 
-An AI-powered customer support training platform designed to help support representatives practice customer interactions, retrieve company policy information, and review previous training sessions.
+An AI-powered customer support training and coaching platform designed to help support representatives practise customer interactions, retrieve relevant company-policy information, receive response guidance, and review conversation performance.
 
 ## 🚀 Overview
 
-AI Customer Support Coach combines conversational AI with a knowledge base to support realistic customer service training. It provides different modes for practicing conversations, querying company policies, and reviewing saved sessions.
+The **AI Customer Support Coaching Assistant** combines conversational AI, Retrieval-Augmented Generation (RAG), and a multi-agent workflow to support realistic customer-service training.
 
-The project uses a React frontend and a FastAPI backend, with Retrieval-Augmented Generation (RAG) to ground responses in relevant knowledge-base documents.
+The current application uses **Streamlit for the frontend** and **FastAPI for the backend**. It supports three interaction modes:
+
+- **Simulator Mode:** Practise conversations with an AI-generated customer based on a selected scenario and persona.
+- **Manual Mode:** Enter customer messages manually and receive analysis, knowledge recommendations, and coaching.
+- **Replay Mode:** Review an existing conversation or transcript and analyse it turn by turn.
+
+The assistant is designed to help an agent understand the customer's concern, find relevant support information, prepare an appropriate response, and recognise possible escalation risks. Post-interaction analysis can be used to review the overall conversation and identify areas for improvement.
 
 ## ✨ Key Features
 
-- **Simulator Mode:** Practice customer support conversations in a simulated environment.
-- **Manual Mode:** Submit queries and retrieve the top three relevant knowledge-base passages with source filenames.
-- **Replay Mode:** Review previously saved training sessions and conversation history.
-- **Knowledge Base:** Upload company policy and FAQ PDFs for text extraction, chunking, and retrieval.
-- **AI-Powered Responses:** Generate context-grounded answers using a large language model.
-- **Source References:** Display relevant document sources to support responses.
-- **Session Persistence:** Preserve session information across refreshes using the configured storage mechanism.
-- **Interactive Interface:** Navigate training modes and knowledge-base functionality through a React-based UI.
+- **Multiple Training Modes:** Simulator, Manual, and Replay.
+- **Customer Simulation:** Generate customer messages for practice scenarios.
+- **Intent and Emotion Analysis:** Analyse customer intent, sentiment, emotion, and frustration signals.
+- **Knowledge Base and RAG:** Upload support documents, process their text, and retrieve relevant information.
+- **AI Coaching and Suggested Replies:** Generate context-aware response suggestions and coaching feedback.
+- **Escalation Monitoring:** Identify signals such as repeated complaints, unresolved issues, strong dissatisfaction, or requests for senior assistance.
+- **Post-Interaction Analysis:** Review a conversation summary, resolution quality, frustration indicators, high-risk turns, and improvement recommendations.
+- **Session Review:** Review previous session information where session persistence is configured.
+- **Knowledge Sources:** Display retrieved passages and source information where available.
+- **Analytics and Reporting:** Present session-level insights; report export and visual analytics depend on the enabled implementation.
 
 ## 🛠️ Technology Stack
 
 | Component | Technology |
 |---|---|
-| Frontend | React.js, Vite |
+| Frontend | Streamlit |
 | Backend | Python, FastAPI |
 | API Server | Uvicorn |
+| LLM Provider | Groq API |
+| Configured Language Model | `openai/gpt-oss-20b` |
+| Agent Workflow Orchestration | LangGraph |
+| Data Validation | Pydantic |
 | PDF Processing | PyPDF |
-| Retrieval | Embeddings and semantic similarity |
-| Vector Storage | ChromaDB, if enabled in the current implementation |
-| Language Model | Groq API |
-| Session Storage | SQLite, if enabled in the current implementation |
+| Text Embeddings | Sentence Transformers |
+| Embedding Model | `all-MiniLM-L6-v2` |
+| Vector Database | ChromaDB |
 | Environment Configuration | Python dotenv |
+| Development Tools | Git, GitHub, Visual Studio Code |
 
-## 📁 Project Structure
+## 🧠 AI Agents and Main Components
+
+The application separates tasks into focused components so that each part of the workflow has a clear responsibility.
+
+| Component / Agent | Responsibility |
+|---|---|
+| Customer Simulator Agent | Generates customer messages based on the selected scenario and persona. |
+| Intent and Emotion Analysis | Estimates the customer's intent, sentiment, emotion, and frustration from conversation turns. |
+| Knowledge Agent | Searches the ChromaDB knowledge collection and returns relevant policy or FAQ passages. |
+| AI Coaching and Response Assistant | Uses the conversation context and available knowledge to suggest a suitable reply and provide coaching feedback. |
+| Escalation Monitor | Checks for escalation indicators and provides risk-related guidance. |
+| Summary Agent | Produces a concise summary of the completed conversation. |
+| Interaction Analysis | Reviews resolution quality, frustration patterns, high-risk turns, and areas for improvement. |
+
+The exact sequence of components depends on the selected interaction mode and the workflow configured in the application.
+
+## 📚 Knowledge Base and RAG
+
+The knowledge base allows the assistant to use company-specific information instead of relying only on the language model's general knowledge.
+
+### RAG workflow
+
+1. Upload a support-policy or FAQ PDF.
+2. Extract text from the document using PyPDF.
+3. Split the extracted text into smaller, overlapping chunks.
+4. Generate vector embeddings using Sentence Transformers (`all-MiniLM-L6-v2`).
+5. Store the chunks and their embeddings in ChromaDB.
+6. Convert a user's query into an embedding.
+7. Retrieve the most relevant passages from the vector database.
+8. Provide the retrieved context to the language model to support a grounded response.
+9. Display relevant knowledge passages and source information where supported.
+
+The current project configuration uses a chunk size of approximately **800 characters**, an overlap of approximately **120 characters**, and retrieves up to **three relevant chunks**. These values can be adjusted in the implementation.
+
+## 🔄 Application Workflow
+
+1. The user opens the Streamlit application.
+2. The user selects Simulator, Manual, or Replay mode.
+3. A customer message is generated, entered, or loaded from a conversation.
+4. The backend processes the turn through the relevant workflow components.
+5. Intent, sentiment, emotion, and frustration signals are analysed.
+6. The Knowledge Agent retrieves relevant passages from ChromaDB when required.
+7. The coaching component prepares a suggested response and practical guidance.
+8. The Escalation Monitor checks for risk indicators and recommends an intervention when appropriate.
+9. The Streamlit interface displays the conversation and the available AI insights.
+10. After the conversation, the summary and interaction-analysis components prepare post-session feedback.
+
+## 🏗️ Project Structure
+
+The structure below is a guide to the main application components. File and directory names may differ slightly in the working repository.
 
 ```text
-ai-coaching-assistant-v2/
+ai-coaching-assistant/
 ├── backend/
 │   ├── main.py
-│   ├── conversation_agent.py
-│   └── knowledge_base.py
+│   ├── agents/
+│   │   ├── conversation_agent.py
+│   │   ├── knowledge_agent.py
+│   │   ├── coaching_agent.py
+│   │   ├── intent_emotion_agent.py
+│   │   ├── escalation_agent.py
+│   │   └── summary_agent.py
+│   ├── knowledge_base/
+│   └── ...
 ├── frontend/
-│   ├── public/
-│   ├── src/
-│   │   ├── App.jsx
-│   │   ├── IntroPage.jsx
-│   │   └── KnowledgeBase.jsx
-│   ├── package.json
-│   └── vite.config.js
-├── knowledge_base/
-├── docs/
+│   └── streamlit_app_tabs.py
+├── support_knowledge/
+├── .env
 ├── .gitignore
+├── requirements.txt
 └── README.md
 ```
 
-*Note: The structure is illustrative. Actual files and directories may differ as development progresses.*
+> **Note:** This is an illustrative structure, not a guarantee that every listed folder or filename exists in the current branch. Refer to the repository for the actual file layout.
 
 ## ⚙️ Prerequisites
 
-Before running the application, ensure you have:
+Before running the application, ensure that you have:
 
-- Python 3.13 or a compatible version
-- Node.js and npm
-- Git
-- A Groq API key for LLM-powered functionality
+- Python 3.13 or a compatible Python version.
+- Git.
+- A Groq API key for language-model functionality.
+- Internet connectivity for hosted LLM inference.
+- A modern web browser.
+
+Node.js and npm are **not required for the current Streamlit frontend**.
 
 ## 💻 Installation and Setup
 
 ### 1. Clone the repository
 
 ```bash
-git clone https://github.com/kulwinder9115/ai-customer-support-coach.git
-cd ai-customer-support-coach
+git clone https://github.com/kulwinder9115/ai-customer-support-coaching-assistant.git
+cd ai-customer-support-coaching-assistant
 ```
 
-### 2. Configure the backend
+If your repository uses a different URL or directory name, use the URL and folder name shown on your GitHub repository page.
 
-Create and activate a Python virtual environment if you do not already have one.
+### 2. Create and activate a virtual environment
 
 **Windows PowerShell:**
 
@@ -86,17 +152,29 @@ python -m venv .venv
 .\.venv\Scripts\Activate.ps1
 ```
 
-Install the backend dependencies using the dependency file available in the repository.
+### 3. Install dependencies
 
-Create a `.env` file in the project root and add your API key:
+If the repository contains a `requirements.txt` file, run:
+
+```powershell
+pip install -r requirements.txt
+```
+
+If dependencies are managed differently in your current branch, follow that branch's dependency configuration.
+
+### 4. Configure environment variables
+
+Create a `.env` file in the project root and add your Groq API key:
 
 ```env
 GROQ_API_KEY=your_groq_api_key
 ```
 
-Never commit your actual API key or `.env` file to GitHub.
+Do not publish your real API key. Keep `.env` out of version control.
 
-Start the backend from the project root:
+### 5. Start the FastAPI backend
+
+From the project root, run:
 
 ```powershell
 uvicorn backend.main:app --reload
@@ -104,68 +182,63 @@ uvicorn backend.main:app --reload
 
 The backend API documentation should be available at:
 
+```text
 http://127.0.0.1:8000/docs
-
-### 3. Configure the frontend
-
-Open a separate terminal in the project root and run:
-
-```powershell
-cd frontend
-npm install
-npm run dev
 ```
 
-Open the local URL displayed in the terminal by Vite.
+### 6. Start the Streamlit frontend
 
-## 🔄 Application Workflow
+Open a **separate terminal**, activate the same virtual environment, and run the Streamlit application:
 
-1. The user opens the application and selects a training mode.
-2. The frontend sends requests to the backend API.
-3. The backend processes the request using the appropriate application component.
-4. For knowledge-base queries, relevant passages are retrieved from indexed documents.
-5. The language model uses the retrieved context when generating grounded responses.
-6. The application presents the response, source information, or session details to the user.
+```powershell
+streamlit run frontend/streamlit_app_tabs.py
+```
 
-## 📚 Knowledge Base and RAG
+If the Streamlit entry-point file is located elsewhere in your current branch, replace the path with its actual location.
 
-The knowledge base enables the application to answer questions using company-specific information.
+Streamlit will display a local application URL in the terminal, usually:
 
-The workflow includes:
-
-1. Uploading company policy or FAQ PDFs.
-2. Extracting text from uploaded documents.
-3. Splitting extracted text into smaller chunks.
-4. Creating embeddings and indexing chunks using the configured retrieval system.
-5. Retrieving relevant passages in response to a query.
-6. Providing the retrieved context to the language model.
-7. Displaying relevant passages and source filenames where supported.
-
-This approach helps make responses more relevant to company documentation instead of relying solely on the language model's general knowledge.
-
-## 🔐 Security and Best Practices
-
-- Keep API keys and credentials in environment variables.
-- Exclude `.env`, `.venv/`, `node_modules/`, and sensitive local data from version control.
-- Avoid uploading confidential company documents or real customer information to public repositories.
-- Validate uploaded documents and handle unsupported or invalid files safely.
+```text
+http://localhost:8501
+```
 
 ## 🧪 Testing
 
-Test the application by:
+Test the main application workflows using sample, non-confidential data:
 
-- Starting the backend and checking the API documentation.
-- Running the frontend and verifying navigation between modes.
-- Uploading a sample policy PDF and checking the number of chunks stored.
-- Submitting a query and verifying retrieved passages and source filenames.
-- Checking that session information persists after a page refresh, where implemented.
+- Start the FastAPI backend and check that its API documentation opens.
+- Start the Streamlit frontend and verify that the application loads.
+- Check the frontend-to-backend connection.
+- Run a sample conversation in Simulator mode.
+- Enter a sample customer message in Manual mode.
+- Load or review a sample transcript in Replay mode.
+- Upload a sample support-policy PDF and verify that its text is processed and indexed.
+- Ask a question that is answered by the uploaded document and check the retrieved passages.
+- Check whether the suggested reply uses the conversation context and relevant knowledge.
+- Test repeated complaints or a request for senior assistance to review escalation monitoring.
+- Complete a conversation and inspect the post-interaction summary and analysis.
+- Review previous-session information where persistence is enabled.
 
-## 👥 Contributors
+## 🔐 Security and Best Practices
 
-Developed collaboratively as an AI/ML project focused on customer support training, conversational AI, and knowledge-base retrieval.
+- Store API keys and credentials in environment variables.
+- Never commit `.env`, `.venv/`, or other sensitive local files to GitHub.
+- Keep `.gitignore` updated to exclude secrets, virtual environments, caches, and local databases.
+- Use sample or anonymised conversations during development and demonstrations.
+- Do not upload confidential company policies or real customer information to a public repository.
+- Validate uploaded files and handle unsupported or invalid documents safely.
+- Treat AI-generated sentiment, frustration, and escalation assessments as decision-support signals, not as guaranteed facts.
 
-## 📌 Project Status
+## ⚠️ Project Status
 
 **Development in progress.**
 
-Features and implementation details may evolve as the project develops.
+The project is being developed as part of the **Infosys Springboard Internship 7.0**. Features, agent workflows, analytics, and implementation details may evolve as development continues. Refer to the current development branch for the latest implementation.
+
+## 👥 Contributors
+
+Developed collaboratively as an AI/ML project focused on customer-support training, conversational AI, retrieval-augmented generation, and agent-based workflows.
+
+## 📌 Acknowledgement
+
+This project was developed as part of the Infosys Springboard Internship 7.0. It provided practical experience in integrating language models, building a RAG pipeline, orchestrating AI components, and developing an interactive application using Streamlit and FastAPI.
